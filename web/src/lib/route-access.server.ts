@@ -91,6 +91,8 @@ export const ROUTE_ACCESS = {
   "/settings": { loader: "admin", action: "admin", note: "accounts, roles, passwords, configuration" },
   "/connect": { loader: "admin", action: "admin", note: "Akiroo handshake; the route answers a non-admin itself (connectAccess)" },
   "/connect/return": { loader: "admin", note: "Akiroo handshake return; the route answers a non-admin itself (connectAccess)" },
+  "/api/tokens": { loader: "admin", action: "admin", note: "scoped API tokens: list and mint (the plaintext is returned once, at minting)" },
+  "/api/tokens/:id/revoke": { action: "admin", note: "scoped API tokens: revoke" },
 
   // ── Signed in; an authority grant decides every mutation inside the route ─
   "/": { loader: "viewer", action: "viewer", note: "approve grant for decisions and launches; editor for submit-request" },

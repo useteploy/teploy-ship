@@ -324,7 +324,10 @@ export async function currentUser(request: Request): Promise<Principal | null> {
 // them from another site carrying a code a login bounce would have dropped;
 // Ship starts the handshake now, so the exemption is gone and this entry is the
 // live gate rather than a backstop. Both routes also check admin themselves.
-const ADMIN_PREFIXES = ["/settings", "/users", "/connect"];
+// /api/tokens mints and lists scoped API tokens (lane 1.3a): whoever can mint
+// one chooses what it may read, so it is the admin's alone — and a scoped
+// token is never an admin, so no token can mint or list another.
+const ADMIN_PREFIXES = ["/settings", "/users", "/connect", "/api/tokens"];
 // Governed by the authority grants (governance.ts) INSIDE the route, not by
 // role here: a named user may hold `approve` or `policies` without being an
 // editor or admin, and a viewer may read what the rules are. Every mutation on

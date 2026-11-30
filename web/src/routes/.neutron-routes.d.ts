@@ -24,6 +24,8 @@ declare module "@neutron-build/core" {
     | `/api/runs/${string}/thread`
     | `/api/runs/${string}/workspace`
     | "/api/runs/scan"
+    | "/api/tokens"
+    | `/api/tokens/${string}/revoke`
     | "/attention"
     | "/bulletin-admin"
     | `/bulletin/${string}`

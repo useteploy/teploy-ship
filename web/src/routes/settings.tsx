@@ -17,9 +17,11 @@ import type { AkirooResolution, ResolvedValue, Role, UserView, ShipRuntime } fro
 
 import { shipRuntime, defaultModel } from "../lib/store.server.js";
 import { SETTINGS_VIEWS, settingsView, groupVisible, settingLabel, groupLabel } from "../views/settings-views.js";
-import { currentUser } from "../lib/session.server.js";
 import type { Principal } from "../lib/session.server.js";
 import { requireRouteRole } from "../lib/route-access.server.js";
+import { createToken, listTokens, revokeToken } from "../lib/tokens.server.js";
+import type { TokenListing } from "../lib/tokens.server.js";
+import type { ApiToken } from "teploy-ship/runtime";
 
 export const config = { mode: "app" };
 
@@ -47,9 +49,19 @@ interface SettingsData {
   view: import("../views/settings-views.js").SettingsView;
   groups: Group[];
   users: UserView[];
+  /** Scoped API tokens (lane 1.3a): name, grant, state. Never a hash. */
+  tokens: TokenListing[];
   me: Principal;
   /** Set when the operator has just come back from a completed connect. */
   connected?: string;
+}
+
+/** What the action hands the page. `created` carries a token's plaintext — this once. */
+interface SettingsActionData {
+  error?: string;
+  ok?: string;
+  checks?: ConnectionCheck[];
+  created?: { token: ApiToken; plaintext: string };
 }
 
 /**
@@ -197,6 +209,7 @@ export async function loader({ request }: { request: Request }): Promise<Setting
   const runtime = await shipRuntime();
   const num = (name: string, def: string): Row => value(name, `default (${def})`);
   const users = await runtime.users.list();
+  const tokens = await listTokens({ tokens: runtime.apiTokens, audit: runtime.readAudit });
   const params = new URL(request.url).searchParams;
   const view = settingsView(params.get("view"));
   const justConnected = params.get("connected") === "1";
@@ -213,6 +226,7 @@ export async function loader({ request }: { request: Request }): Promise<Setting
     view,
     me,
     users,
+    tokens,
     // Read from the store, never from the redirect: the point of landing here
     // is to see what this Ship is actually bound to now.
     ...(justConnected && akiroo.target !== undefined ? { connected: akiroo.target.url } : {}),
@@ -381,19 +395,35 @@ async function ensureAdminRemains(runtime: ShipRuntime, undo: () => Promise<void
   throw new Error("cannot remove or demote the last admin (another admin was changed at the same time)");
 }
 
-export async function action({ request }: { request: Request }): Promise<{ error?: string; ok?: string; checks?: ConnectionCheck[] }> {
-  // Every intent below creates, promotes, re-passwords or deletes an account.
-  // The role is checked HERE: the layout's gate was the only check, and one
-  // percent-encoded letter in the path walked an editor past it (SHIP-01).
-  await requireRouteRole(request, "/settings", "action");
+export async function action({ request }: { request: Request }): Promise<SettingsActionData> {
+  // Every intent below creates, promotes, re-passwords or deletes an account,
+  // or mints and revokes scoped API tokens. The role is checked HERE: the
+  // layout's gate was the only check, and one percent-encoded letter in the
+  // path walked an editor past it (SHIP-01).
+  const me = await requireRouteRole(request, "/settings", "action");
   const runtime = await shipRuntime();
   const form = await request.formData();
   const intent = String(form.get("intent") ?? "");
   const username = String(form.get("username") ?? "");
   try {
     if (intent === "check-connections") {
-      if ((await currentUser(request))?.role !== "admin") return { error: "Only an administrator can check service connections." };
+      if (me.role !== "admin") return { error: "Only an administrator can check service connections." };
       return { checks: await checkConnections() };
+    }
+    // Scoped API tokens (lane 1.3a): the same service /api/tokens calls. The
+    // plaintext rides this one answer to the page and is not stored.
+    if (intent === "token-create") {
+      const created = await createToken(
+        { tokens: runtime.apiTokens },
+        { name: form.get("name"), capabilities: form.getAll("capabilities"), repos: String(form.get("repos") ?? ""), expiresAt: String(form.get("expiresAt") ?? "") },
+        me.user,
+      );
+      return { created: { token: created.token, plaintext: created.plaintext } };
+    }
+    if (intent === "token-revoke") {
+      const token = await revokeToken({ tokens: runtime.apiTokens }, String(form.get("tokenId") ?? ""));
+      if (token === null) return { error: "No token has that id." };
+      return { ok: `Revoked ${token.name}. It stops working on its next request.` };
     }
     if (intent === "create") {
       await runtime.users.create(username, String(form.get("password") ?? ""), normalizeRole(String(form.get("role") ?? "viewer")));
@@ -446,7 +476,7 @@ function ConfigGroup({ group, advanced }: { group: Group; advanced: boolean }) {
     : <section class="config-section"><h3>{groupLabel(group.title)}</h3>{rows}</section>;
 }
 
-export default function Settings({ data, actionData }: { data: SettingsData; actionData?: { error?: string; ok?: string; checks?: ConnectionCheck[] } }) {
+export default function Settings({ data, actionData }: { data: SettingsData; actionData?: SettingsActionData }) {
   const title = SETTINGS_VIEWS.find(view => view.key === data.view)?.label ?? "Settings";
   return <>
     <div class="page-heading"><div><h1 class="page">Settings</h1><p class="meta">Manage your team, connections, and how Ship runs your work.</p></div><a class="button" href="/account">Your account</a></div>
@@ -459,7 +489,8 @@ export default function Settings({ data, actionData }: { data: SettingsData; act
       <p class="meta">
         Accounts and roles for this dashboard. <b>Admin</b> manages users, sources, and secrets; <b>editor</b> approves
         runs and launches work; <b>viewer</b> is read-only. Access governs this dashboard — the SHIP_WEB_TOKEN remains an
-        admin master credential and API bearer.
+        admin master credential and API bearer. For scripts and agents, mint a scoped <a href="#api-tokens">API token</a> below
+        instead of handing out that credential.
       </p>
       {actionData?.error !== undefined && <p style="color:var(--red)">{actionData.error}</p>}
       {actionData?.ok !== undefined && <p style="color:var(--green)">{actionData.ok}</p>}
@@ -513,6 +544,68 @@ export default function Settings({ data, actionData }: { data: SettingsData; act
                     <input type="hidden" name="intent" value="delete" />
                     <input type="hidden" name="username" value={u.username} />
                     <button class="sm deny" type="submit">Remove</button>
+                  </form>
+                )}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table></div>
+
+      <h2 id="api-tokens" style={{ marginTop: "30px" }}>API tokens</h2>
+      <p class="meta">
+        Read-only credentials for scripts and agents. A token reads runs only — it can never approve, launch, steer or
+        change anything — and only for the repositories in its allowlist, matched exactly as <code>owner/repo</code>.
+        <b> run status</b> answers what a run is (state, times, pull request, cost). <b>run content</b> additionally answers
+        what it said (task, conversation, diffs, output), under a best-effort redaction that may still include secrets a
+        tool printed — grant it only where that is understood. Use it as <code>Authorization: Bearer &lt;token&gt;</code>{"" }
+        on <code>/api/runs</code>.
+      </p>
+      {actionData?.created !== undefined && (
+        <p class="notice" role="status">
+          <b>{actionData.created.token.name}</b> was created. Copy the token now: it is shown this once and cannot be shown again.
+          <code style={{ display: "block", userSelect: "all", marginTop: "6px", overflowWrap: "anywhere" }}>{actionData.created.plaintext}</code>
+        </p>
+      )}
+
+      <form method="post" class="team-form">
+        <input type="hidden" name="intent" value="token-create" />
+        <label class="field">Token name<input type="text" name="name" placeholder="e.g. ci-status" required autoComplete="off" /></label>
+        <label class="field">May read
+          <span class="row-actions" style={{ gap: "12px" }}>
+            <label><input type="checkbox" name="capabilities" value="runs:status" checked /> run status</label>
+            <label><input type="checkbox" name="capabilities" value="runs:content" /> run content (includes status)</label>
+          </span>
+        </label>
+        <label class="field">Repositories<input type="text" name="repos" placeholder="acme/api, acme/web" required autoComplete="off" /></label>
+        <label class="field">Expires (optional)<input type="date" name="expiresAt" /></label>
+        <button class="primary" type="submit">Create token</button>
+      </form>
+
+      <div class="table-wrap"><table class="runs">
+        <thead>
+          <tr><th>Name</th><th>May read</th><th>Repositories</th><th>Created</th><th>Expires</th><th>Last used</th><th>Reads</th><th>State</th><th><span class="sr-only">Actions</span></th></tr>
+        </thead>
+        <tbody>
+          {data.tokens.length === 0 && (
+            <tr><td colSpan={9} class="meta">No API tokens yet. Every script that needs to read runs can have its own, and can be switched off on its own.</td></tr>
+          )}
+          {data.tokens.map((row) => (
+            <tr key={row.token.id}>
+              <td>{row.token.name}<span class="meta"> · {row.token.id}</span></td>
+              <td>{row.token.capabilities.join(", ")}</td>
+              <td>{row.token.repos.join(", ")}</td>
+              <td class="meta">{row.token.createdAt.slice(0, 10)}</td>
+              <td class="meta">{row.token.expiresAt === "" ? "never" : row.token.expiresAt.slice(0, 10)}</td>
+              <td class="meta">{row.token.lastUsedAt === "" ? "never" : row.token.lastUsedAt.slice(0, 16).replace("T", " ") + " UTC"}</td>
+              <td class="meta">{row.reads ?? "n/a"}</td>
+              <td><span class={`status ${row.state === "active" ? "completed" : row.state === "revoked" ? "cancelled" : "failed"}`}>{row.state}</span></td>
+              <td style="text-align:right">
+                {row.state === "active" && (
+                  <form method="post">
+                    <input type="hidden" name="intent" value="token-revoke" />
+                    <input type="hidden" name="tokenId" value={row.token.id} />
+                    <button class="sm deny" type="submit">Revoke</button>
                   </form>
                 )}
               </td>
