@@ -11,7 +11,7 @@ import {
   type TakeoverSession,
 } from "../../../dist/takeover.js";
 import { testIntegrityPanel, parseOraclePaths, type TestIntegrityPanel } from "./test-integrity-view.js";
-import { workspaceRecovery, conversation, diffSnapshots, evidence, previewPanel } from "./workspace.js";
+import { workspaceRecovery, conversation, diffSnapshots, evidence, findingsFrom, planFrom, previewPanel } from "./workspace.js";
 import type { Message, DiffSnapshot, Evidence, PreviewPanel } from "./workspace.js";
 import { publicOrigin } from "./oidc.server.js";
 import { previewFrameBase } from "./preview-frame.server.js";
@@ -224,37 +224,6 @@ export interface RunData {
   takeoverTab: "console" | "editor" | "browser" | "changes" | "handback";
   /** The signed-in user's name, so the card can say "held by you". */
   viewer: string | null;
-}
-
-/**
- * The `scan-findings` step's recorded result (a ParsedFindings).
- *
- * Read from the STEP rather than from the run's output because a scan that is
- * still running, or that failed after its findings were recorded, has the step
- * and no output. Shape-checked field by field: this is JSON out of an event
- * log, and a log written by an older build is a normal thing to be reading.
- */
-function findingsFrom(events: { type: string; name?: string; data?: unknown }[]): { findings: ScanFinding[]; notes: string[] } {
-  const step = events.find((e) => e.type === "step-completed" && e.name === "scan-findings");
-  const result = (step?.data as { result?: unknown } | undefined)?.result as
-    | { findings?: unknown; errors?: unknown; found?: unknown }
-    | undefined;
-  if (result === undefined) return { findings: [], notes: [] };
-  const findings = Array.isArray(result.findings)
-    ? result.findings.filter((f): f is ScanFinding => typeof f === "object" && f !== null && typeof (f as ScanFinding).title === "string")
-    : [];
-  const notes = Array.isArray(result.errors) ? result.errors.filter((e): e is string => typeof e === "string") : [];
-  return { findings, notes };
-}
-
-/** The plan-think step's recorded text ({text, usage} or a bare string). */
-function planFrom(events: { type: string; name?: string; data?: unknown }[]): string | undefined {
-  const step = events.find((e) => e.type === "step-completed" && e.name === "plan-think");
-  if (step === undefined) return undefined;
-  const result = (step.data as { result?: unknown } | undefined)?.result;
-  if (typeof result === "string") return result;
-  const text = (result as { text?: unknown } | undefined)?.text;
-  return typeof text === "string" ? text : undefined;
 }
 
 // This is the one route with an open reliability question (b7d5db3: a run

@@ -1,4 +1,5 @@
 import { parseReply, transcriptTurn } from "../../../dist/actions.js";
+import type { ScanFinding } from "teploy-ship/runtime";
 import { frameAllowed } from "./csp.js";
 /** Read-only projections of recorded work. Never infer a passing check from agent prose. */
 export interface LogEvent {
@@ -169,6 +170,37 @@ export function conversation(events: LogEvent[]): Message[] {
   }
   return messages;
 }
+/**
+ * The `scan-findings` step's recorded result (a ParsedFindings), read from the
+ * STEP rather than the run's output: a scan that is still running, or that
+ * failed after its findings were recorded, has the step and no output.
+ * Shape-checked field by field — this is JSON out of an event log, and a log
+ * written by an older build is a normal thing to be reading. Shared by the
+ * run page (run-data.server.ts) and the JSON result view (run-read.server.ts).
+ */
+export function findingsFrom(events: LogEvent[]): { findings: ScanFinding[]; notes: string[] } {
+  const step = events.find((e) => e.type === "step-completed" && e.name === "scan-findings");
+  const result = (step?.data as { result?: unknown } | undefined)?.result as
+    | { findings?: unknown; errors?: unknown; found?: unknown }
+    | undefined;
+  if (result === undefined) return { findings: [], notes: [] };
+  const findings = Array.isArray(result.findings)
+    ? result.findings.filter((f): f is ScanFinding => typeof f === "object" && f !== null && typeof (f as ScanFinding).title === "string")
+    : [];
+  const notes = Array.isArray(result.errors) ? result.errors.filter((e): e is string => typeof e === "string") : [];
+  return { findings, notes };
+}
+
+/** The plan-think step's recorded text ({text, usage} or a bare string). Shared by the run page and the JSON result view. */
+export function planFrom(events: LogEvent[]): string | undefined {
+  const step = events.find((e) => e.type === "step-completed" && e.name === "plan-think");
+  if (step === undefined) return undefined;
+  const result = (step.data as { result?: unknown } | undefined)?.result;
+  if (typeof result === "string") return result;
+  const text = (result as { text?: unknown } | undefined)?.text;
+  return typeof text === "string" ? text : undefined;
+}
+
 export function diffSnapshots(events: LogEvent[]): DiffSnapshot[] {
   const snapshots: DiffSnapshot[] = [];
   for (const e of events) {

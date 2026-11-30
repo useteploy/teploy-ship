@@ -13,10 +13,13 @@ declare module "@neutron-build/core" {
     | "/api/incidents/intake"
     | "/api/incidents/intake/dash"
     | "/api/policies"
+    | "/api/runs"
+    | `/api/runs/${string}`
     | `/api/runs/${string}/decide`
     | `/api/runs/${string}/findings`
     | `/api/runs/${string}/live`
     | `/api/runs/${string}/promote`
+    | `/api/runs/${string}/result`
     | `/api/runs/${string}/rollback-delivery`
     | `/api/runs/${string}/thread`
     | `/api/runs/${string}/workspace`

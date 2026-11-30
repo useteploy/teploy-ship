@@ -102,7 +102,9 @@ export const ROUTE_ACCESS = {
   "/policies": { loader: "viewer", action: "viewer", note: "policies grant" },
   "/sources": { loader: "viewer", note: "redirect to /projects" },
   "/api/policies": { loader: "viewer", action: "viewer", note: "policies grant" },
+  "/api/runs": { loader: "viewer", note: "read, per-run visibility" },
   "/api/runs/scan": { action: "viewer", note: "approve grant" },
+  "/api/runs/:id": { loader: "viewer", note: "read, per-run visibility" },
   "/api/runs/:id/decide": { action: "viewer", note: "approve grant" },
   "/api/runs/:id/promote": { action: "viewer", note: "approve grant" },
   "/api/runs/:id/rollback-delivery": { action: "viewer", note: "approve grant" },
@@ -110,6 +112,7 @@ export const ROUTE_ACCESS = {
   "/api/runs/:id/live": { loader: "viewer", note: "read, per-run visibility" },
   "/api/runs/:id/thread": { loader: "viewer", note: "read, per-run visibility" },
   "/api/runs/:id/workspace": { loader: "viewer", note: "read, per-run visibility" },
+  "/api/runs/:id/result": { loader: "viewer", note: "read, per-run visibility" },
   "/account": { loader: "viewer", action: "viewer", note: "self-service password change" },
   "/logout": { loader: "viewer", action: "viewer", note: "anyone signed in can sign out" },
 
@@ -165,10 +168,10 @@ export function routeNeed(route: RoutePattern, handler: RouteHandler): RouteNeed
  * from the middleware AND from the handler's own `requireRouteRole`.
  *
  * Loaders only, because a token reads: no action is listed here, so no action
- * is reachable. Every value is `runs:content` today because each of these
- * routes returns run content (task text, conversation, diffs, output,
- * recordings); a status-only token reaches none of them and reads
- * `/api/runs…` instead (run-read.server.ts). HTML pages are absent on
+ * is reachable. The `/api/runs…` routes are the machine surface a token is
+ * meant for — the status view on `runs:status`, the content view beside it
+ * on `runs:content` (run-read.server.ts). The older per-run read routes
+ * return content, so each needs `runs:content`. HTML pages are absent on
  * purpose: they embed the full run payload, and a program wants JSON.
  *
  * A route added here must also be `loader: "viewer"` in ROUTE_ACCESS — the
@@ -176,6 +179,9 @@ export function routeNeed(route: RoutePattern, handler: RouteHandler): RouteNeed
  * (run-access.server.ts): reaching the route is not reaching every run.
  */
 export const SCOPED_TOKEN_ACCESS = {
+  "/api/runs": "runs:status",
+  "/api/runs/:id": "runs:status",
+  "/api/runs/:id/result": "runs:content",
   "/api/runs/:id/live": "runs:content",
   "/api/runs/:id/thread": "runs:content",
   "/api/runs/:id/workspace": "runs:content",

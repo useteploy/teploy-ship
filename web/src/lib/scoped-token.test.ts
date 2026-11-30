@@ -43,8 +43,14 @@ type Capability = TokenCapability;
 
 const PATTERNS = Object.keys(ROUTE_ACCESS) as RoutePattern[];
 
-/** The routes a token may read today. Each is `loader: viewer` in the table; none is public. */
-const READ_ROUTES = new Set<RoutePattern>(["/api/runs/:id/live", "/api/runs/:id/thread", "/api/runs/:id/workspace", "/api/runs/:id/findings", "/api/artifacts/:id"]);
+/**
+ * The routes a token may read. Each is `loader: viewer` in the table; none is
+ * public. A status-only token reaches the two status routes; a content token
+ * reaches those and the content routes.
+ */
+const STATUS_ROUTES = new Set<RoutePattern>(["/api/runs", "/api/runs/:id"]);
+const CONTENT_ROUTES = new Set<RoutePattern>(["/api/runs/:id/result", "/api/runs/:id/live", "/api/runs/:id/thread", "/api/runs/:id/workspace", "/api/runs/:id/findings", "/api/artifacts/:id"]);
+const READ_ROUTES = new Set<RoutePattern>([...STATUS_ROUTES, ...CONTENT_ROUTES]);
 
 /** A concrete URL path for a pattern. */
 function concrete(pattern: string): string {
@@ -249,8 +255,8 @@ test("scopedTokenMayReach: loaders on the run-read routes, at the token's capabi
   for (const pattern of PATTERNS) {
     for (const handler of ["loader", "action"] as const) {
       assert.equal(scopedTokenMayReach(pattern, handler, content), READ_ROUTES.has(pattern) && handler === "loader", `${handler} ${pattern} as a content token`);
-      // A status-only token reaches none of today's read routes: each returns content.
-      assert.equal(scopedTokenMayReach(pattern, handler, status), false, `${handler} ${pattern} as a status token`);
+      // A status-only token reaches the status routes and none of the content routes.
+      assert.equal(scopedTokenMayReach(pattern, handler, status), STATUS_ROUTES.has(pattern) && handler === "loader", `${handler} ${pattern} as a status token`);
     }
   }
   assert.equal(scopedTokenMayReach("/api/runs/:id/decide", "action", content), false, "an action is never reachable, whatever the route");
@@ -260,9 +266,14 @@ test("scopedTokenMayReach: loaders on the run-read routes, at the token's capabi
 
 test("scopedTokenPathAllowed is GET-only and path-shaped, for the middleware", () => {
   const content = { id: "c", name: "c", capabilities: ["runs:status", "runs:content"] as Capability[], repos: ["acme/api"] };
+  const status = { id: "s", name: "s", capabilities: ["runs:status"] as Capability[], repos: ["acme/api"] };
   assert.equal(scopedTokenPathAllowed("GET", "/api/runs/x1/live", content), true);
   assert.equal(scopedTokenPathAllowed("HEAD", "/api/runs/x1/live", content), true, "HEAD is a GET without a body");
   assert.equal(scopedTokenPathAllowed("POST", "/api/runs/x1/live", content), false, "a POST to a loader-only route is not a read");
+  assert.equal(scopedTokenPathAllowed("GET", "/api/runs", status), true, "the list is a status read");
+  assert.equal(scopedTokenPathAllowed("GET", "/api/runs/x1", status), true, "so is the single-run status");
+  assert.equal(scopedTokenPathAllowed("GET", "/api/runs/x1/result", status), false, "the result carries content");
+  assert.equal(scopedTokenPathAllowed("GET", "/api/runs/x1/live", status), false);
   assert.equal(scopedTokenPathAllowed("GET", "/api/runs/x1/decide", content), false);
   assert.equal(scopedTokenPathAllowed("GET", "/api/runs/scan", content), false, "a static sibling is not the parameterised route");
   assert.equal(scopedTokenPathAllowed("GET", "/API/RUNS/X1/LIVE", content), false, "the router is case-sensitive; so is this");
@@ -308,9 +319,24 @@ test("no spelling of any route lets a scoped token reach a handler outside its g
   assert.ok(walked > 400, `only ${walked} requests walked`);
 });
 
-test("a status-only token is refused by the middleware on every existing read route, because each returns content", async () => {
+test("a status-only token reaches the status routes and is refused, by the middleware, on every content route", async () => {
   const plaintext = await mintOnRuntime("status-walk", ["runs:status"]);
-  for (const path of ["/api/runs/x1/live", "/api/runs/x1/thread", "/api/runs/x1/workspace", "/api/runs/x1/findings", "/api/artifacts/x1"]) {
+  // The status surface: the list and the single-run status.
+  for (const path of ["/api/runs", "/api/runs/x1"]) {
+    let reached = false;
+    const response = await middleware(
+      bearer(plaintext, path),
+      {} as never,
+      async () => {
+        reached = true;
+        return new Response("handler");
+      },
+    );
+    assert.equal(reached, true, `${path}: a status read`);
+    assert.notEqual(response.status, 403, path);
+  }
+  // Everything else that a content token may read says 403, naming the capability.
+  for (const path of ["/api/runs/x1/result", "/api/runs/x1/live", "/api/runs/x1/thread", "/api/runs/x1/workspace", "/api/runs/x1/findings", "/api/artifacts/x1"]) {
     let reached = false;
     const response = await middleware(
       bearer(plaintext, path),
@@ -324,6 +350,35 @@ test("a status-only token is refused by the middleware on every existing read ro
     assert.equal(response.status, 403, path);
     assert.match(await response.text(), /runs:content/, `${path}: the refusal names the capability it needs`);
   }
+  // And the whole table: no spelling of any route lets a status token
+  // anywhere but the two status routes.
+  let walked = 0;
+  for (const pattern of PATTERNS) {
+    for (const method of ["GET", "POST"]) {
+      for (const raw of variants(concrete(pattern))) {
+        const gate = gatePath(raw);
+        if (gate === null || isExempt(gate)) continue;
+        const target = routed(raw);
+        let reached = false;
+        const response = await middleware(
+          bearer(plaintext, raw, method),
+          {} as never,
+          async () => {
+            reached = true;
+            return new Response("handler");
+          },
+        );
+        walked += 1;
+        if (reached) {
+          assert.equal(method, "GET", `${method} ${raw} (${pattern}) reached`);
+          assert.ok(target !== null && target !== undefined && STATUS_ROUTES.has(target), `${method} ${raw} (${pattern}) reached ${target}`);
+        } else {
+          assert.equal(response.status, 403, `${method} ${raw} (${pattern})`);
+        }
+      }
+    }
+  }
+  assert.ok(walked > 400, `only ${walked} requests walked`);
 });
 
 test("a scoped token on a page gets a plain-text 403, on an API route a problem+json 403", async () => {

@@ -74,7 +74,7 @@ export interface ThreadHistoryOptions {
 }
 
 export async function threadHistory(
-  runtime: ShipRuntime,
+  runtime: Pick<ShipRuntime, "store">,
   runId: string,
   options: ThreadHistoryOptions = {},
 ): Promise<ThreadHistory> {
