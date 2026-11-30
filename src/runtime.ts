@@ -75,6 +75,8 @@ import { FileUserStore, NucleusUserStore } from "./users.js";
 import type { UserStore } from "./users.js";
 import { FileApiTokenStore, NucleusApiTokenStore } from "./api-tokens.js";
 import type { ApiTokenStore } from "./api-tokens.js";
+import { FileReadAuditStore, NucleusReadAuditStore } from "./read-audit.js";
+import type { ReadAuditEntry, ReadAuditStore, ReadView } from "./read-audit.js";
 import { FileDeliveryLog, NucleusDeliveryLog } from "./deliveries.js";
 import type { DeliveryLog } from "./deliveries.js";
 import type { Actor } from "./actor.js";
@@ -300,6 +302,8 @@ export {
   tokenAllowsRepo,
   tokenMay,
 } from "./api-tokens.js";
+export type { ReadAuditEntry, ReadAuditStore, ReadView } from "./read-audit.js";
+export { FileReadAuditStore, MemoryReadAuditStore, NucleusReadAuditStore, READ_AUDIT_DEFAULT_LIMIT } from "./read-audit.js";
 export { BOOTSTRAP_ADMIN_CLAIM_KEY, bootstrapAdmin } from "./bootstrap-admin.js";
 export type { BootstrapAdminResult, BootstrapAdminOutcome, BootstrapRuntime } from "./bootstrap-admin.js";
 export type { Actor, ActorKind } from "./actor.js";
@@ -518,6 +522,12 @@ export interface ShipRuntime {
    * verify a bearer, and answers unauthenticated rather than guessing.
    */
   apiTokens: ApiTokenStore;
+  /**
+   * One row per read made with a scoped API token (lane 1.3a): which token,
+   * which run, which view, when. Required like `apiTokens`, for the same
+   * reason — an audited read that cannot be recorded is refused.
+   */
+  readAudit: ReadAuditStore;
   /** Seen webhook deliveries — replay protection for the public hook routes. */
   deliveries: DeliveryLog;
   /**
@@ -583,6 +593,7 @@ export function fileRuntime(): ShipRuntime {
     live: new FileLiveStore(),
     users: new FileUserStore(),
     apiTokens: new FileApiTokenStore(),
+    readAudit: new FileReadAuditStore(),
     deliveries: new FileDeliveryLog(),
     outbox: new FileOutbox(),
     deliveryRecords: new FileDeliveryStore(),
@@ -714,6 +725,7 @@ export async function nucleusRuntime(
     live: new NucleusLiveStore(db),
     users: new NucleusUserStore(db),
     apiTokens: new NucleusApiTokenStore(db),
+    readAudit: new NucleusReadAuditStore(db),
     deliveries: new NucleusDeliveryLog(db),
     outbox: new NucleusOutbox(db),
     deliveryRecords: new NucleusDeliveryStore(db),
