@@ -1,7 +1,7 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 
-import { normalizeRole, roleAllows } from "teploy-ship/runtime";
-import type { Role } from "teploy-ship/runtime";
+import { looksLikeApiToken, normalizeRole, roleAllows } from "teploy-ship/runtime";
+import type { ApiToken, ApiTokenStore, Role, TokenGrant } from "teploy-ship/runtime";
 
 import { publicOrigin } from "./oidc.server.js";
 import { shipRuntime, webToken } from "./store.server.js";
@@ -12,12 +12,21 @@ import { shipRuntime, webToken } from "./store.server.js";
  * web surface stays horizontally scalable (no shared session store) and the
  * principal maps 1:1 to a future OIDC claim.
  *
- * Three ways to authenticate, in order:
+ * Four ways to authenticate, in order:
  *   1. `Authorization: Bearer <SHIP_WEB_TOKEN>` — API + bootstrap, admin.
- *   2. `ship_session` signed cookie — a logged-in user carrying their role.
- *   3. Legacy `ship_token` cookie == SHIP_WEB_TOKEN — back-compat, admin.
+ *   2. `Authorization: Bearer tps_…` — a scoped API token (lane 1.3a): its own
+ *      principal, a viewer that reaches run-read routes only, for the
+ *      repositories in its allowlist. route-access.server.ts and
+ *      run-access.server.ts decide what it may do; this file only
+ *      establishes who it is.
+ *   3. `ship_session` signed cookie — a logged-in user carrying their role.
+ *   4. Legacy `ship_token` cookie == SHIP_WEB_TOKEN — back-compat, admin.
  * The env SHIP_WEB_TOKEN is always an admin master credential, so an operator
- * is never locked out and existing API callers keep working.
+ * is never locked out and existing API callers keep working. A scoped token
+ * is never that: no cookie is ever minted for one, and no cookie can carry
+ * its grant — the grant exists only while the bearer is presented, and it is
+ * re-read from the store on every request, so revoking a token takes effect
+ * on the next request with nothing to restart.
  */
 
 export interface Principal {
@@ -31,6 +40,13 @@ export interface Principal {
   /** Friendly name for display. Falls back to `user`. */
   display?: string;
   role: Role;
+  /**
+   * Present ONLY for a scoped API token, and only on a principal built from
+   * the bearer path. It is what the route gate and `mayViewRun` read; every
+   * other principal has none and keeps the human behaviour. Never serialised
+   * into a session cookie.
+   */
+  token?: TokenGrant;
 }
 
 /** How a session was established. "pw" = local account (role is re-read from the
@@ -93,6 +109,73 @@ export function tokenMatches(presented: string | null): boolean {
   const a = createHash("sha256").update(presented).digest();
   const b = createHash("sha256").update(webToken()).digest();
   return timingSafeEqual(a, b);
+}
+
+// ── Scoped API tokens ────────────────────────────────────────────────────
+
+/**
+ * The identity a scoped token carries: `token:<id>`. No account can hold it
+ * (a username cannot contain `:`), and it is not the master credential's
+ * reserved `token` — so nothing that keys on `Principal.user` can confuse a
+ * scoped token with either.
+ */
+export const SCOPED_TOKEN_USER_PREFIX = "token:";
+export function scopedTokenUser(id: string): string {
+  return `${SCOPED_TOKEN_USER_PREFIX}${id}`;
+}
+
+/**
+ * How often a token's `last used` stamp is written. The page polls its
+ * endpoints every few seconds and an MCP client may poll faster; a write per
+ * request would turn reads into store traffic (Dash's A20). At most one write
+ * per token per process per interval, and none while the STORED stamp is
+ * already this recent (another process wrote it).
+ */
+const TOKEN_TOUCH_INTERVAL_MS = 60_000;
+const touchMemo = new Map<string, number>();
+
+export interface ScopedTokenDeps {
+  store: Pick<ApiTokenStore, "verify" | "touch">;
+  now?: () => number;
+  /** Per-process record of the last write, so the throttle can be tested without sharing one. */
+  memo?: Map<string, number>;
+}
+
+/**
+ * The principal a presented scoped-token plaintext authenticates, or null.
+ *
+ * Null for everything that is not a live token: the wrong shape (no store
+ * read at all), unknown, revoked, expired — and a store that cannot answer.
+ * That last one is deliberate: a credential that "could not be checked" is
+ * not a credential, so the request proceeds as unauthenticated rather than
+ * trusted. The store is read on EVERY call: there is no cache to outlive a
+ * revocation.
+ */
+export async function scopedTokenPrincipal(presented: string, deps?: ScopedTokenDeps): Promise<Principal | null> {
+  if (!looksLikeApiToken(presented)) return null;
+  const store = deps?.store ?? (await shipRuntime()).apiTokens;
+  const now = deps?.now ?? Date.now;
+  let token: ApiToken | null;
+  try {
+    token = await store.verify(presented, new Date(now()));
+  } catch {
+    return null;
+  }
+  if (token === null) return null;
+  const at = now();
+  const memo = deps?.memo ?? touchMemo;
+  const lastWrite = memo.get(token.id);
+  const stored = Date.parse(token.lastUsedAt);
+  const recent = (stamp: number): boolean => Number.isFinite(stamp) && at - stamp < TOKEN_TOUCH_INTERVAL_MS;
+  if (!recent(lastWrite ?? Number.NaN) && !recent(stored)) {
+    memo.set(token.id, at);
+    // Telemetry: a use record that cannot be written is no reason to refuse the read.
+    await store.touch(token.id, new Date(at)).catch(() => {});
+  }
+  const grant: TokenGrant = { id: token.id, name: token.name, capabilities: [...token.capabilities], repos: [...token.repos] };
+  // The least role there is. Everything above "may read" is refused for a
+  // token by the route gate before any role is consulted.
+  return { user: scopedTokenUser(token.id), display: token.name, role: "viewer", token: grant };
 }
 
 // ── Stateless signed sessions ────────────────────────────────────────────
@@ -201,6 +284,12 @@ export async function currentUser(request: Request): Promise<Principal | null> {
   const auth = request.headers.get("authorization");
   const bearer = auth?.startsWith("Bearer ") === true ? auth.slice(7) : null;
   if (bearer !== null && tokenMatches(bearer)) return { user: "token", role: "admin" };
+  // A scoped token: its own principal, or nobody. Only the shape reaches the
+  // store, so every other bearer (a forged one, another product's) costs nothing.
+  if (bearer !== null && looksLikeApiToken(bearer)) {
+    const scoped = await scopedTokenPrincipal(bearer);
+    if (scoped !== null) return scoped;
+  }
 
   const session = verifySession(readCookie(request, SESSION_COOKIE));
   if (session !== null) {
@@ -235,7 +324,10 @@ export async function currentUser(request: Request): Promise<Principal | null> {
 // them from another site carrying a code a login bounce would have dropped;
 // Ship starts the handshake now, so the exemption is gone and this entry is the
 // live gate rather than a backstop. Both routes also check admin themselves.
-const ADMIN_PREFIXES = ["/settings", "/users", "/connect"];
+// /api/tokens mints and lists scoped API tokens (lane 1.3a): whoever can mint
+// one chooses what it may read, so it is the admin's alone — and a scoped
+// token is never an admin, so no token can mint or list another.
+const ADMIN_PREFIXES = ["/settings", "/users", "/connect", "/api/tokens"];
 // Governed by the authority grants (governance.ts) INSIDE the route, not by
 // role here: a named user may hold `approve` or `policies` without being an
 // editor or admin, and a viewer may read what the rules are. Every mutation on

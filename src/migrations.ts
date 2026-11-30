@@ -1,4 +1,6 @@
 import { CONNECT_REQUEST_COLUMNS } from "./connect-requests.js";
+import { API_TOKEN_COLUMNS } from "./api-tokens.js";
+import { READ_AUDIT_COLUMNS } from "./read-audit.js";
 import { RUNTIME_CONFIG_COLUMNS } from "./runtime-config.js";
 import { TASK_REQUIREMENT_COLUMNS } from "./task-requirements.js";
 import type { NucleusPgwire } from "./nucleus-pgwire.js";
@@ -503,6 +505,77 @@ const docsRepoColumn: Migration = {
   },
 };
 
+/**
+ * 011 — ship_api_tokens: the scoped API tokens (lane 1.3a, api-tokens.ts):
+ * name, hash, capability set, repo allowlist, expiry, last use, revocation.
+ *
+ * A no-op on a fresh install, exactly like 006-008: the store's own CREATE
+ * TABLE IF NOT EXISTS brings the table into existence and this runner exists
+ * only for a table that already holds rows and needs a shape change.
+ *
+ * If it ever fires, the rebuilt table is EMPTY and the old rows survive in
+ * ship_api_tokens_011. That is deliberately the safe direction for a
+ * credential: a token whose row cannot be read as the current shape stops
+ * authenticating rather than authenticating with fields read back as NULL —
+ * `revoked_at` as NULL is a revoked token that works again. An admin re-mints
+ * what they need.
+ */
+const apiTokensTable: Migration = {
+  id: "011-ship-api-tokens",
+  description: "rebuild ship_api_tokens when its shape is behind the store DDL",
+  async needed(db) {
+    if (!(await tableExists(db, "ship_api_tokens"))) return false; // fresh install: the store DDL creates it
+    return !(await hasColumns(db, "ship_api_tokens", API_TOKEN_COLUMNS));
+  },
+  async run(db) {
+    await db.query("ALTER TABLE ship_api_tokens RENAME TO ship_api_tokens_011");
+    await db.query(
+      `CREATE TABLE ship_api_tokens (
+        token_id TEXT,
+        name TEXT,
+        token_hash TEXT,
+        capabilities TEXT,
+        repos TEXT,
+        expires_at TEXT,
+        created_at TEXT,
+        created_by TEXT,
+        last_used_at TEXT,
+        revoked_at TEXT
+      )`,
+    );
+  },
+};
+
+/**
+ * 012 — ship_read_audit: one row per read made with a scoped API token
+ * (lane 1.3a, read-audit.ts): token id, run id, view, time.
+ *
+ * A no-op on a fresh install, exactly like 006-011. If it ever fires, the
+ * rebuilt table is EMPTY and the old rows survive in ship_read_audit_012 —
+ * nothing is copied, because a shape this module has never released has no
+ * knowable column names, and an audit row guessed at is worse than one kept
+ * aside intact.
+ */
+const readAuditTable: Migration = {
+  id: "012-ship-read-audit",
+  description: "rebuild ship_read_audit when its shape is behind the store DDL",
+  async needed(db) {
+    if (!(await tableExists(db, "ship_read_audit"))) return false; // fresh install: the store DDL creates it
+    return !(await hasColumns(db, "ship_read_audit", READ_AUDIT_COLUMNS));
+  },
+  async run(db) {
+    await db.query("ALTER TABLE ship_read_audit RENAME TO ship_read_audit_012");
+    await db.query(
+      `CREATE TABLE ship_read_audit (
+        token_id TEXT,
+        run_id TEXT,
+        view TEXT,
+        at TEXT
+      )`,
+    );
+  },
+};
+
 export const MIGRATIONS: Migration[] = [
   docsSourceColumn,
   steerConsumedTurn,
@@ -514,6 +587,8 @@ export const MIGRATIONS: Migration[] = [
   taskRequirementsTable,
   docsClaimedAt,
   docsRepoColumn,
+  apiTokensTable,
+  readAuditTable,
 ];
 
 /**

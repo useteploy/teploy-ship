@@ -7,6 +7,13 @@ page with its test command and intended authority; an allowlisted forge alone
 does not create a connected project. Supply your Ship origin and bearer token
 through your own secret handling; never commit tokens or put them in URLs.
 
+This client submits and decides work, so it needs the admin master credential.
+A caller that only reads runs should not hold that: give it a scoped API token
+(`Authorization: Bearer tps_…`) — named, revocable, bound to an allowlist of
+repositories, read-only — and read `GET /api/runs`, `GET /api/runs/<id>` and,
+with `runs:content`, `GET /api/runs/<id>/result`. See
+[docs/API_TOKENS.md](API_TOKENS.md).
+
 ```js
 import { randomUUID } from 'node:crypto';
 import { ShipClient } from './examples/http-client.mjs';

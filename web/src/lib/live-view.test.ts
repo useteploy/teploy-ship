@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 
 import { MemoryRuntimeConfig } from "../../../dist/runtime-config.js";
+import { MemoryReadAuditStore } from "teploy-ship/runtime";
 import { liveDiffKey, liveOutputKey, liveWatchKey } from "../../../dist/live-view.js";
 import { liveViewResponse } from "./live-view.server.js";
 import { LIVE_POLL_MS, diffLineTone, diffView, terminalView, type LiveBody } from "./live-view.js";
@@ -87,6 +88,34 @@ test("live endpoint: returns the redacted terminal and diff, and heartbeats only
   } finally {
     delete process.env.SHIP_LIVE_WEB_TOKEN;
   }
+});
+
+test("live endpoint: a scoped token's read refreshes no heartbeat — its read causes no write — and a status-only token is refused before any run is read", async () => {
+  // The heartbeat keeps the worker computing diffs inside the sandbox for the
+  // run; a read-only credential must not be able to spend that (fix round).
+  const config = new MemoryRuntimeConfig();
+  // A token's read is recorded before it is served, so the runtime has an audit store.
+  const audit = new MemoryReadAuditStore();
+  const grant = { id: "a1b2c3d4e5f60718", name: "reader", repos: ["acme/api"] };
+  const content: Principal = { user: "token:a1b2c3d4e5f60718", role: "viewer", token: { ...grant, capabilities: ["runs:status", "runs:content"] } };
+  const statusOnly: Principal = { user: "token:a1b2c3d4e5f60718", role: "viewer", token: { ...grant, capabilities: ["runs:status"] } };
+  const deps = (principal: Principal) => ({
+    principal: async () => principal,
+    // A run on the token's allowlisted repository (a run with none is in nobody's allowlist).
+    runtime: async () => ({ config, loadMeta: async () => ({ status: "running", repo: "acme/api" }) as never, readAudit: audit }) as never,
+    enabled: () => true,
+  });
+  const served = await liveViewResponse(req, "run-1", deps(content));
+  assert.equal(served.status, 200, "a content token reads the live view");
+  assert.equal(await config.get(liveWatchKey("run-1")), undefined, "and writes no heartbeat");
+  assert.equal((await audit.recent()).length, 1, "its read is recorded, as every scoped read is");
+  const refused = await liveViewResponse(req, "run-1", deps(statusOnly));
+  assert.equal(refused.status, 403);
+  assert.equal(await config.get(liveWatchKey("run-1")), undefined);
+  assert.equal((await audit.recent()).length, 1, "a refused read records nothing");
+  // Control: the same read by a person does refresh it.
+  await liveViewResponse(req, "run-1", deps({ user: "vic", role: "viewer" }));
+  assert.ok(await config.get(liveWatchKey("run-1")) !== undefined);
 });
 
 test("live route is read-only: it exports a loader and no action", async () => {

@@ -73,6 +73,10 @@ import { FileLiveStore, NucleusLiveStore } from "./live.js";
 import type { LiveStore } from "./live.js";
 import { FileUserStore, NucleusUserStore } from "./users.js";
 import type { UserStore } from "./users.js";
+import { FileApiTokenStore, NucleusApiTokenStore } from "./api-tokens.js";
+import type { ApiTokenStore } from "./api-tokens.js";
+import { FileReadAuditStore, NucleusReadAuditStore } from "./read-audit.js";
+import type { ReadAuditEntry, ReadAuditStore, ReadView } from "./read-audit.js";
 import { FileDeliveryLog, NucleusDeliveryLog } from "./deliveries.js";
 import type { DeliveryLog } from "./deliveries.js";
 import type { Actor } from "./actor.js";
@@ -283,6 +287,23 @@ export { FileOutbox, NucleusOutbox, flushOutbox, notificationId } from "./outbox
 export { FileDeliveryLog, NucleusDeliveryLog, DELIVERY_TTL_S } from "./deliveries.js";
 export type { UserStore, ShipUser, UserView, Role } from "./users.js";
 export { validatePassword, validateUsername } from "./users.js";
+export type { ApiToken, ApiTokenStore, NewApiToken, TokenCapability, TokenGrant } from "./api-tokens.js";
+export {
+  FileApiTokenStore,
+  MemoryApiTokenStore,
+  NucleusApiTokenStore,
+  TOKEN_CAPABILITIES,
+  TOKEN_PREFIX,
+  hashApiToken,
+  looksLikeApiToken,
+  normalizeCapabilities,
+  normalizeRepoAllowlist,
+  normalizeTokenName,
+  tokenAllowsRepo,
+  tokenMay,
+} from "./api-tokens.js";
+export type { ReadAuditEntry, ReadAuditStore, ReadView } from "./read-audit.js";
+export { FileReadAuditStore, MemoryReadAuditStore, NucleusReadAuditStore, READ_AUDIT_DEFAULT_LIMIT } from "./read-audit.js";
 export { BOOTSTRAP_ADMIN_CLAIM_KEY, bootstrapAdmin } from "./bootstrap-admin.js";
 export type { BootstrapAdminResult, BootstrapAdminOutcome, BootstrapRuntime } from "./bootstrap-admin.js";
 export type { Actor, ActorKind } from "./actor.js";
@@ -494,6 +515,19 @@ export interface ShipRuntime {
   live: LiveStore;
   /** Local dashboard accounts + roles (Teploy RBAC contract). */
   users: UserStore;
+  /**
+   * Scoped API tokens (lane 1.3a): named, hashed, repo-scoped READ
+   * credentials for scripts and agents. Required like `users`, because
+   * authenticating one must fail closed: a runtime without the store cannot
+   * verify a bearer, and answers unauthenticated rather than guessing.
+   */
+  apiTokens: ApiTokenStore;
+  /**
+   * One row per read made with a scoped API token (lane 1.3a): which token,
+   * which run, which view, when. Required like `apiTokens`, for the same
+   * reason — an audited read that cannot be recorded is refused.
+   */
+  readAudit: ReadAuditStore;
   /** Seen webhook deliveries — replay protection for the public hook routes. */
   deliveries: DeliveryLog;
   /**
@@ -558,6 +592,8 @@ export function fileRuntime(): ShipRuntime {
     steer: new FileSteerStore(),
     live: new FileLiveStore(),
     users: new FileUserStore(),
+    apiTokens: new FileApiTokenStore(),
+    readAudit: new FileReadAuditStore(),
     deliveries: new FileDeliveryLog(),
     outbox: new FileOutbox(),
     deliveryRecords: new FileDeliveryStore(),
@@ -688,6 +724,8 @@ export async function nucleusRuntime(
     steer: new NucleusSteerStore(db),
     live: new NucleusLiveStore(db),
     users: new NucleusUserStore(db),
+    apiTokens: new NucleusApiTokenStore(db),
+    readAudit: new NucleusReadAuditStore(db),
     deliveries: new NucleusDeliveryLog(db),
     outbox: new NucleusOutbox(db),
     deliveryRecords: new NucleusDeliveryStore(db),

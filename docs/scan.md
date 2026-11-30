@@ -32,7 +32,13 @@ Read the result back when the run finishes:
       "notes": []
     }
 
-The same findings are on the run page under **Scan findings**.
+The same findings are on the run page under **Scan findings**, and in the
+content view of `GET /api/runs/<id>/result`.
+
+A program that only reads results should not hold the admin credential that
+`POST /api/runs/scan` needs. Give it a scoped API token with
+`runs:content` ([API_TOKENS.md](API_TOKENS.md)): it reads `/findings` and
+`/result` for any run on a repository in its allowlist, and nothing else.
 
 ## The finding shape
 

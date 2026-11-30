@@ -2,12 +2,15 @@ import { RUN_FILTERS, runCategory, filterRuns } from "../../lib/run-filter.js";
 import type { RunMeta } from "teploy-ship/runtime";
 
 import { shipRuntime } from "../../lib/store.server.js";
+import { currentUser } from "../../lib/session.server.js";
 import { SubNav } from "../../lib/subnav.js";
 import { RUN_VIEWS } from "../../views/run-views.js";
 import Reviews from "../../views/reviews.js";
 import { loader as reviewsLoader } from "../../views/reviews.server.js";
 import type { ReviewsData } from "../../views/reviews.js";
 import { requireRouteRole } from "../../lib/route-access.server.js";
+import { mayViewRun } from "../../lib/run-access.server.js";
+import type { MayViewRun } from "../../lib/run-access.server.js";
 
 export const config = { mode: "app" };
 
@@ -20,10 +23,11 @@ interface RunsData {
   runs: RunMeta[];
 }
 
-export async function loader({ request }: { request: Request }): Promise<RunsData | ReviewsData> {
+export async function loader({ request }: { request: Request }, deps: { mayView?: MayViewRun } = {}): Promise<RunsData | ReviewsData> {
   await requireRouteRole(request, "/runs", "loader");
   if (new URL(request.url).searchParams.get("view") === "reviews") return reviewsLoader();
   const runtime = await shipRuntime();
+  const principal = await currentUser(request);
   const [runs, places] = await Promise.all([runtime.listMeta(), runtime.placement.all()]);
   for (const r of runs) {
     const host = places[r.runId];
@@ -31,13 +35,20 @@ export async function loader({ request }: { request: Request }): Promise<RunsDat
   }
   // Most-recent first.
   runs.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
+  // The run-access rule (run-access.server.ts) on the list. A person sees
+  // every run, as before and with no extra read; a scoped API token would
+  // see only the runs on its allowlisted repositories (it cannot open this
+  // page — route-access.server.ts — but the JSON list shares this rule).
+  const mayView = deps.mayView ?? mayViewRun;
+  const visible = await Promise.all(runs.map((r) => mayView(principal!, r.runId)));
+  const shown = runs.filter((_, i) => visible[i] === true);
   const params = new URL(request.url).searchParams;
   const query = params.get("q") ?? "";
   const requested = params.get("status") ?? "all";
   const status = RUN_FILTERS.find(value => value === requested) ?? "all";
-  const counts: Record<string, number> = { all: runs.length };
-  for (const run of runs) { const key = runCategory(run.status); counts[key] = (counts[key] ?? 0) + 1; }
-  return { view: "runs", runs: filterRuns(runs, status, query), total: runs.length, counts, query, status };
+  const counts: Record<string, number> = { all: shown.length };
+  for (const run of shown) { const key = runCategory(run.status); counts[key] = (counts[key] ?? 0) + 1; }
+  return { view: "runs", runs: filterRuns(shown, status, query), total: shown.length, counts, query, status };
 }
 
 function short(s: string, n: number): string {

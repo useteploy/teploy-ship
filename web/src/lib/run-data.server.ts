@@ -11,7 +11,7 @@ import {
   type TakeoverSession,
 } from "../../../dist/takeover.js";
 import { testIntegrityPanel, parseOraclePaths, type TestIntegrityPanel } from "./test-integrity-view.js";
-import { workspaceRecovery, conversation, diffSnapshots, evidence, previewPanel } from "./workspace.js";
+import { workspaceRecovery, conversation, diffSnapshots, evidence, findingsFrom, planFrom, previewPanel } from "./workspace.js";
 import type { Message, DiffSnapshot, Evidence, PreviewPanel } from "./workspace.js";
 import { publicOrigin } from "./oidc.server.js";
 import { previewFrameBase } from "./preview-frame.server.js";
@@ -42,6 +42,18 @@ import { taskStateView } from "./task-state.js";
 import type { TaskStateView } from "./task-state.js";
 import { threadViewEnabled } from "./thread-chain.server.js";
 import { liveViewEnabled } from "./live-view.server.js";
+import { mayViewRun, runRepoOf } from "./run-access.server.js";
+import type { MayViewRun } from "./run-access.server.js";
+import { auditReads, mayCauseReadSideEffects, mayReadRun, readAuditUnavailable, recordRead } from "./run-read.server.js";
+import type { ThreadHistoryOptions } from "./workspace.server.js";
+
+/** What a caller may vary about `runData`. Both fields are test seams; production passes none. */
+export interface RunDataDeps {
+  /** Tests only: stands in for run-access mayViewRun. */
+  mayView?: MayViewRun;
+  /** The 404 for a run this caller may not read (or, for a scoped token, an unknown one). */
+  notFound?: () => Response;
+}
 
 export interface RunData {
   followUpRequestId: string;
@@ -214,53 +226,52 @@ export interface RunData {
   viewer: string | null;
 }
 
-/**
- * The `scan-findings` step's recorded result (a ParsedFindings).
- *
- * Read from the STEP rather than from the run's output because a scan that is
- * still running, or that failed after its findings were recorded, has the step
- * and no output. Shape-checked field by field: this is JSON out of an event
- * log, and a log written by an older build is a normal thing to be reading.
- */
-function findingsFrom(events: { type: string; name?: string; data?: unknown }[]): { findings: ScanFinding[]; notes: string[] } {
-  const step = events.find((e) => e.type === "step-completed" && e.name === "scan-findings");
-  const result = (step?.data as { result?: unknown } | undefined)?.result as
-    | { findings?: unknown; errors?: unknown; found?: unknown }
-    | undefined;
-  if (result === undefined) return { findings: [], notes: [] };
-  const findings = Array.isArray(result.findings)
-    ? result.findings.filter((f): f is ScanFinding => typeof f === "object" && f !== null && typeof (f as ScanFinding).title === "string")
-    : [];
-  const notes = Array.isArray(result.errors) ? result.errors.filter((e): e is string => typeof e === "string") : [];
-  return { findings, notes };
-}
-
-/** The plan-think step's recorded text ({text, usage} or a bare string). */
-function planFrom(events: { type: string; name?: string; data?: unknown }[]): string | undefined {
-  const step = events.find((e) => e.type === "step-completed" && e.name === "plan-think");
-  if (step === undefined) return undefined;
-  const result = (step.data as { result?: unknown } | undefined)?.result;
-  if (typeof result === "string") return result;
-  const text = (result as { text?: unknown } | undefined)?.text;
-  return typeof text === "string" ? text : undefined;
-}
-
 // This is the one route with an open reliability question (b7d5db3: a run
 // page occasionally 500'd with the trigger never pinned down), so it gets a
 // trace span in addition to the ErrorBoundary every route already has —
 // no-op unless an Observe endpoint + ingest key are set (any family spelling).
-export async function runData({ params, request }: { params: { id: string }; request: Request }): Promise<RunData> {
+export async function runData({ params, request }: { params: { id: string }; request: Request }, deps: RunDataDeps = {}): Promise<RunData> {
   const runId = params.id;
   const query = new URL(request.url).searchParams;
   const span = startSpan("GET /runs/:id", { "run.id": runId });
   try {
     const runtime = await shipRuntime();
+    const principal = await currentUser(request);
+    if (principal === null) throw new Response("Unauthorized", { status: 401 });
     const [meta, events, ranOn, steerNotes] = await Promise.all([
       runtime.loadMeta(runId),
       runtime.store.load(runId),
       runtime.placement.get(runId),
       runtime.steer.pending(runId).catch(() => []),
     ]);
+    // The run-access rule (run-access.server.ts) on the page's own read. A
+    // person keeps today's behaviour exactly: an unknown run still renders
+    // as the page always has, and every run is viewable. A scoped API token
+    // gets the same 404 for a run outside its allowlist as for an unknown
+    // one — so it cannot tell that the other repository has runs — and its
+    // read is recorded before anything is built.
+    const notFound = deps.notFound ?? (() => new Response("Run not found", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } }));
+    const access = await mayReadRun(principal, runId, { meta, events }, { mayView: deps.mayView });
+    if (!access.known ? principal.token !== undefined : !access.allowed) throw notFound();
+    if (principal.token !== undefined) {
+      try {
+        await recordRead(runtime, principal, { runId, view: "content", at: new Date().toISOString() });
+      } catch {
+        throw readAuditUnavailable();
+      }
+    }
+    // Ancestors are content too: for a token (or a test's stand-in) the walk
+    // stops at one it may not view, without naming it.
+    const decide = deps.mayView ?? mayViewRun;
+    const mayViewAncestor: ThreadHistoryOptions["mayView"] =
+      principal.token !== undefined || deps.mayView !== undefined ? (runId, repo) => decide(principal, runId, { repoOf: async () => repo }) : undefined;
+    // A lineage link to a run this caller may not read names a run they
+    // cannot open. For a token (or a test's stand-in) such a link is left
+    // out of the payload, as the thread view leaves it out.
+    const lineage = async (id: string | undefined): Promise<string | undefined> => {
+      if (id === undefined || mayViewAncestor === undefined) return id;
+      return (await mayViewAncestor(id, await runRepoOf(runtime, id))) ? id : undefined;
+    };
     if (meta !== null && ranOn !== null) meta.ranOn = ranOn;
     const outcome = runOutcome(events);
     const cost = costUSD(meta?.model ?? "", outcome.usage);
@@ -301,11 +312,19 @@ export async function runData({ params, request }: { params: { id: string }; req
     const planSupported = projectError === null && (currentProject?.harness ?? process.env.SHIP_HARNESS ?? "native") === "native";
     const facts = verificationFactsFromEvents(events);
     const reviewedHead = (started?.data as any)?.input?.mode === "scan" ? (events.find(e => e.type === "step-completed" && e.name === "repo-setup")?.data as any)?.result?.headSha : undefined;
-    if (facts.pr || typeof (started?.data as any)?.input?.pr === "number") {
-      const principal = await currentUser(request);
-      if (principal) await refreshForgeIfStale(runtime, runId, principal.user).catch(() => {});
+    // A forge refresh is a request the worker acts on (a forge API call). A
+    // person's page load has always queued one for a run with a pull request;
+    // a scoped API token's read causes no write, so it does not.
+    if (mayCauseReadSideEffects(principal) && (facts.pr || typeof (started?.data as any)?.input?.pr === "number")) {
+      await refreshForgeIfStale(runtime, runId, principal.user).catch(() => {});
     }
-    const { history } = await threadHistory(runtime, runId);
+    const thread = await threadHistory(runtime, runId, mayViewAncestor === undefined ? {} : { mayView: mayViewAncestor });
+    const history = thread.history;
+    // The payload serves the thread's earlier runs with their task and
+    // conversation (`ancestors` below): each of those was read as much as
+    // the run itself was, and is recorded before anything is built.
+    const refused = await auditReads({ runtime }, principal, "content", history.slice(0, -1).map((ancestor) => ancestor.runId));
+    if (refused !== null) throw refused;
     const forgeRaw = await runtime.config.get("SHIP_FORGE_STATE_" + runId);
     const forge: WorkspaceReply | null = forgeRaw ? (JSON.parse(forgeRaw) as WorkspaceReply) : null;
     // The reverse link a newer revision left when it removed this run's
@@ -367,22 +386,29 @@ export async function runData({ params, request }: { params: { id: string }; req
     // panel, never the page. Delivery is this run's own record, if any.
     let taskState: TaskStateView | null = null;
     let taskStateError: string | undefined;
-    try {
-      const root = await resolveTaskRoot(runtime.store, runId);
-      const record = taskRecord(
-        root,
-        history.map((h) => ({ meta: { runId: h.runId, task: h.task, status: "", model: "", createdAt: "", updatedAt: "" }, events: h.events })),
-        deliveryRecord !== null ? { state: deliveryRecord.state as Exclude<DeliveryOutcome, "not-recorded"> } : undefined,
-      );
-      taskState = taskStateView(record);
-    } catch (error) {
-      taskStateError = error instanceof Error ? error.message : "task history could not be read";
+    if (thread.ancestorsHidden === true) {
+      // The state is derived from the whole thread, and this caller may not
+      // read all of it. Derived anyway, its anomalies would name the runs
+      // that are hidden ("parent run … is not among the supplied attempts").
+      taskStateError = "this run's earlier runs are not readable by this caller, so the task's state cannot be derived";
+    } else {
+      try {
+        const root = await resolveTaskRoot(runtime.store, runId);
+        const record = taskRecord(
+          root,
+          history.map((h) => ({ meta: { runId: h.runId, task: h.task, status: "", model: "", createdAt: "", updatedAt: "" }, events: h.events })),
+          deliveryRecord !== null ? { state: deliveryRecord.state as Exclude<DeliveryOutcome, "not-recorded"> } : undefined,
+        );
+        taskState = taskStateView(record);
+      } catch (error) {
+        taskStateError = error instanceof Error ? error.message : "task history could not be read";
+      }
     }
     // DF1 (SHIP_FORK): lineage off the recorded input, never re-derived —
     // shape-checked like every other field read out of a log.
     const forkRaw = (started?.data as { input?: { forkOf?: { runId?: unknown; sha?: unknown } } } | undefined)?.input?.forkOf;
     const forkedFrom =
-      typeof forkRaw?.runId === "string" && forkRaw.runId !== ""
+      typeof forkRaw?.runId === "string" && forkRaw.runId !== "" && (await lineage(forkRaw.runId)) !== undefined
         ? { runId: forkRaw.runId, ...(typeof forkRaw.sha === "string" && forkRaw.sha !== "" ? { sha: forkRaw.sha } : {}) }
         : undefined;
     // DS1: the same lineage read for a stacked run — the base run id with the
@@ -391,7 +417,7 @@ export async function runData({ params, request }: { params: { id: string }; req
     // of a log; a record without a runId names no lineage and renders none.
     const stackRaw = (started?.data as { input?: { stack?: { runId?: unknown; pr?: unknown; branch?: unknown; sha?: unknown } } } | undefined)?.input?.stack;
     const stackedOn =
-      typeof stackRaw?.runId === "string" && stackRaw.runId !== ""
+      typeof stackRaw?.runId === "string" && stackRaw.runId !== "" && (await lineage(stackRaw.runId)) !== undefined
         ? {
             runId: stackRaw.runId,
             ...(Number.isSafeInteger(Number(stackRaw.pr)) && Number(stackRaw.pr) > 0 ? { pr: Number(stackRaw.pr) } : {}),
@@ -403,7 +429,7 @@ export async function runData({ params, request }: { params: { id: string }; req
     // authority (approve: editor or above) — forking commissions a new run.
     // Flag off, an in-flight source or a missing grant each hide the button
     // AND are refused again by the route and the enqueue behind it.
-    const launchAuthority = projectError === null && await may('approve', await currentUser(request));
+    const launchAuthority = projectError === null && await may('approve', principal);
     // DS1: the stack action stands here too, on the runs a stack may ride —
     // one that OPENED a pull request of its own (the recorded `repo-pr` step;
     // a follow-up that only revised someone else's PR never did) and is not
@@ -430,11 +456,11 @@ export async function runData({ params, request }: { params: { id: string }; req
       testIntegrity: testIntegrityPanel(events, parseOraclePaths(process.env.SHIP_ORACLE_PATHS)),
       previewPanel: previewPanel(events, facts, { executing, now: Date.now(), dashboardOrigin: publicOrigin(request), frameBase: previewFrameBase(), ...(superseded !== undefined ? { superseded } : {}) }),
       hasPr: facts.pr !== undefined || typeof (started?.data as any)?.input?.pr === "number",
-      parentRunId: typeof (started?.data as any)?.input?.parentRunId === 'string' ? (started?.data as any).input.parentRunId : undefined,
-      taskRootRunId: typeof (started?.data as any)?.taskRootRunId === 'string' ? (started?.data as any).taskRootRunId : undefined,
+      parentRunId: typeof (started?.data as any)?.input?.parentRunId === 'string' ? await lineage((started?.data as any).input.parentRunId) : undefined,
+      taskRootRunId: typeof (started?.data as any)?.taskRootRunId === 'string' ? await lineage((started?.data as any).taskRootRunId) : undefined,
       forkedFrom,
       stackedOn,
-      canSteer: await may('steer', await currentUser(request)),
+      canSteer: await may('steer', principal),
       planSupported,
       requirePlanReview: currentProject?.requirePlanReview === true,
       canLaunch: launchAuthority,
@@ -518,7 +544,7 @@ export async function runData({ params, request }: { params: { id: string }; req
       )
         ? ((query.get("tab") ?? "console") as "console" | "editor" | "browser" | "changes" | "handback")
         : "console",
-      viewer: (await currentUser(request))?.user ?? null,
+      viewer: principal.user,
     };
     span.end("ok", { "run.status": meta?.status ?? "unknown", "run.event_count": events.length });
     return data;

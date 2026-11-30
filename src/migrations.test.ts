@@ -3,6 +3,8 @@ import test from "node:test";
 
 import { DOC_FIELDS } from "./nucleus-pgwire.js";
 import { MIGRATIONS, hasColumns, migrate } from "./migrations.js";
+import { API_TOKEN_COLUMNS } from "./api-tokens.js";
+import { READ_AUDIT_COLUMNS } from "./read-audit.js";
 import { RUN_META_FIELDS } from "./run-store.js";
 import { TASK_REQUIREMENT_COLUMNS } from "./task-requirements.js";
 import type { NucleusPgwire } from "./nucleus-pgwire.js";
@@ -268,6 +270,8 @@ test("each migrated table's shape matches the store DDL that creates it fresh", 
     { table: "ship_runtime_config", file: "runtime-config.ts" },
     { table: "ship_connect_requests", file: "connect-requests.ts" },
     { table: "ship_task_requirements", file: "task-requirements.ts" },
+    { table: "ship_api_tokens", file: "api-tokens.ts" },
+    { table: "ship_read_audit", file: "read-audit.ts" },
   ];
 
   for (const { table, file } of owners) {
@@ -445,4 +449,88 @@ test("008 is ledger-only on a current-shape table, and replay is a no-op", async
   });
   assert.deepEqual(await migrate(stale), ["008-ship-task-requirements"]);
   assert.deepEqual(await migrate(stale), [], "second call must be a no-op");
+});
+
+/**
+ * 011's probe, for ship_api_tokens (lane 1.3a). A column silently missing
+ * from it is an AUTHENTICATION fault, not a display one: `revoked_at` read
+ * back as NULL is a revoked token that verifies again, and `expires_at` read
+ * back as NULL is a token with no expiry. A SELECT-shaped probe would report
+ * every column present forever, record 011 as applied, and leave exactly that.
+ */
+test("011 probes ship_api_tokens write-shaped, and is a no-op on a fresh install", async () => {
+  const fresh = fakeDb();
+  assert.deepEqual(await migrate(fresh), [], "the store DDL creates the table; there is nothing to migrate");
+
+  const stale = fakeDb({
+    existingTables: new Set(["ship_api_tokens"]),
+    // A shape from before the grant columns existed.
+    columns: { ship_api_tokens: ["token_id", "name", "token_hash"] },
+  });
+  assert.deepEqual(await migrate(stale), ["011-ship-api-tokens"]);
+
+  const joined = stale.sql.join("\n");
+  assert.match(
+    joined,
+    /UPDATE ship_api_tokens SET token_id = token_id, name = name, token_hash = token_hash, capabilities = capabilities, repos = repos, expires_at = expires_at, created_at = created_at, created_by = created_by, last_used_at = last_used_at, revoked_at = revoked_at WHERE 1 = 0/,
+    "the shape probe must be an UPDATE",
+  );
+  assert.doesNotMatch(
+    joined,
+    /SELECT[^\n]*\brevoked_at\b/,
+    "a SELECT probe cannot see a missing column on Nucleus — that is the bug this rule exists for",
+  );
+  assert.match(joined, /ALTER TABLE ship_api_tokens RENAME TO ship_api_tokens_011/);
+  // The rebuilt table is empty and nothing is destroyed: a token whose row
+  // this migration cannot name stops authenticating (the safe direction) and
+  // the aside table keeps whatever it held.
+  assert.doesNotMatch(joined, /DROP TABLE|TRUNCATE/i);
+  assert.doesNotMatch(joined, /INSERT INTO ship_api_tokens/);
+});
+
+test("011 is ledger-only on a current-shape table, and replay is a no-op", async () => {
+  const current = fakeDb({
+    existingTables: new Set(["ship_api_tokens"]),
+    columns: { ship_api_tokens: API_TOKEN_COLUMNS },
+  });
+  assert.deepEqual(await migrate(current), []);
+  assert.doesNotMatch(current.sql.join("\n"), /RENAME TO/, "a current-shape table must not be rebuilt");
+  const ledger = await current.query("SELECT id FROM ship_migrations");
+  assert.ok(ledger.some((r) => String(r.id) === "011-ship-api-tokens"), "011 must still be recorded as applied");
+});
+
+/**
+ * 012's probe, for ship_read_audit (lane 1.3a). `view` read back as NULL is a
+ * read nobody can classify — status or content, the distinction the grant
+ * rests on — and `at` as NULL is a read with no time, which for an audit row
+ * is the one field that must exist. A SELECT-shaped probe would report every
+ * column present forever and leave exactly that.
+ */
+test("012 probes ship_read_audit write-shaped, and is a no-op on a fresh install", async () => {
+  const fresh = fakeDb();
+  assert.deepEqual(await migrate(fresh), [], "the store DDL creates the table; there is nothing to migrate");
+
+  const stale = fakeDb({
+    existingTables: new Set(["ship_read_audit"]),
+    columns: { ship_read_audit: ["token_id", "run_id"] },
+  });
+  assert.deepEqual(await migrate(stale), ["012-ship-read-audit"]);
+  const joined = stale.sql.join("\n");
+  assert.match(joined, /UPDATE ship_read_audit SET token_id = token_id, run_id = run_id, view = view, at = at WHERE 1 = 0/, "the shape probe must be an UPDATE");
+  assert.doesNotMatch(joined, /SELECT[^\n]*\bview\b/, "a SELECT probe cannot see a missing column on Nucleus");
+  assert.match(joined, /ALTER TABLE ship_read_audit RENAME TO ship_read_audit_012/);
+  // Nothing is destroyed and nothing is guessed at: the aside keeps the old rows.
+  assert.doesNotMatch(joined, /DROP TABLE|TRUNCATE/i);
+  assert.doesNotMatch(joined, /INSERT INTO ship_read_audit/);
+});
+
+test("012 is ledger-only on a current-shape table, and replay is a no-op", async () => {
+  const current = fakeDb({
+    existingTables: new Set(["ship_read_audit"]),
+    columns: { ship_read_audit: READ_AUDIT_COLUMNS },
+  });
+  assert.deepEqual(await migrate(current), []);
+  assert.doesNotMatch(current.sql.join("\n"), /RENAME TO/, "a current-shape table must not be rebuilt");
+  const ledger = await current.query("SELECT id FROM ship_migrations");
+  assert.ok(ledger.some((r) => String(r.id) === "012-ship-read-audit"), "012 must still be recorded as applied");
 });

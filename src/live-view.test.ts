@@ -489,6 +489,43 @@ test("readLiveView refreshes the watch heartbeat only for an active run, and at 
   assert.equal(await config.get(liveWatchKey("run-r")), undefined);
 });
 
+test("readLiveView with watch: false serves what is there and writes nothing — for an observer that must cause no write", async () => {
+  // A scoped API token reading /live is such an observer (lane 1.3a). The
+  // heartbeat is not bookkeeping: while it is fresh the worker keeps running
+  // a diff inside the sandbox for that run, so a token polling an active run
+  // would be spending worker and sandbox work on every poll.
+  const config = new MemoryRuntimeConfig();
+  await config.set(liveOutputKey("run-q"), JSON.stringify({ runId: "run-q", command: "make", startedAt: "", lastChunkAt: "", at: "", running: true, output: "building", truncated: false }));
+  const calls: string[] = [];
+  const spying = {
+    get: (key: string) => {
+      calls.push(`get ${key}`);
+      return config.get(key);
+    },
+    set: (key: string, value: string) => {
+      calls.push(`set ${key}`);
+      return config.set(key, value);
+    },
+  };
+
+  const view = await readLiveView(spying, "run-q", { active: true, by: "token:x", watch: false });
+  assert.equal(view.output?.output, "building", "the terminal row is still served");
+  assert.ok(!calls.some((call) => call.startsWith("set")), `no write of any kind: ${calls.join(", ")}`);
+  assert.ok(!calls.includes(`get ${liveWatchKey("run-q")}`), "the watch row is not even read");
+  assert.equal(await config.get(liveWatchKey("run-q")), undefined, "so no heartbeat exists");
+
+  // A heartbeat a person left behind is not refreshed by the token either: it
+  // goes stale on its own, and the worker stops diffing for it.
+  const stale = JSON.stringify({ at: "2020-01-01T00:00:00.000Z", by: "viewer" });
+  await config.set(liveWatchKey("run-q"), stale);
+  await readLiveView(spying, "run-q", { active: true, by: "token:x", watch: false });
+  assert.equal(await config.get(liveWatchKey("run-q")), stale, "a stale heartbeat stays exactly as it was");
+
+  // Control: the default is unchanged — a person's read still refreshes it.
+  await readLiveView(config, "run-q", { active: true, by: "viewer" });
+  assert.notEqual(await config.get(liveWatchKey("run-q")), stale);
+});
+
 test("liveDiffCommand refuses unsafe bases", () => {
   assert.throws(() => liveDiffCommand({ sha: "abc; rm -rf /" }));
   assert.throws(() => liveDiffCommand({ branch: "-x" }));
