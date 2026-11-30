@@ -4,7 +4,7 @@ import type { ScanFinding } from "teploy-ship/runtime";
 import { currentUser } from "../../../../lib/session.server.js";
 import { shipRuntime } from "../../../../lib/store.server.js";
 import { requireRouteRole } from "../../../../lib/route-access.server.js";
-import { authorizeRunRead } from "../../../../lib/run-read.server.js";
+import { authorizeRunRead, contentJson, json } from "../../../../lib/run-read.server.js";
 
 export const config = { mode: "app" };
 
@@ -58,9 +58,9 @@ export async function loader({ request, params }: LoaderArgs): Promise<Response>
     // A 200 with mode:"fix" rather than a 404: "this run is not a scan" is an
     // answer, and a caller sweeping a night's runs should not have to treat it
     // as an error.
-    return json(200, { run: runId, mode: mode ?? "fix", scan: false, findings: [] as ScanFinding[] });
+    return contentJson(principal, { run: runId, mode: mode ?? "fix", scan: false, findings: [] as ScanFinding[] });
   }
-  return json(200, {
+  return contentJson(principal, {
     run: runId,
     mode: "scan",
     scan: true,
@@ -75,10 +75,6 @@ export async function loader({ request, params }: LoaderArgs): Promise<Response>
     findings: Array.isArray(result?.findings) ? result.findings : [],
     notes: Array.isArray(result?.errors) ? result.errors : [],
   });
-}
-
-function json(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }
 
 // A route with only server handlers still needs a default export or the router

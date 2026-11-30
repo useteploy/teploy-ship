@@ -6,7 +6,7 @@ import { currentUser, requiredRole, roleAllows, type Principal } from "./session
 import { shipRuntime } from "./store.server.js";
 import { scopedTokenMayReach } from "./route-access.server.js";
 import type { MayViewRun } from "./run-access.server.js";
-import { authorizeRunRead } from "./run-read.server.js";
+import { authorizeRunRead, contentJson, json, mayCauseReadSideEffects } from "./run-read.server.js";
 
 export { liveViewEnabled };
 
@@ -59,11 +59,11 @@ export async function liveViewResponse(request: Request, runId: string, deps: De
   if (!gate.ok) return gate.response;
   const meta = gate.run.meta!;
   const active = !TERMINAL.has(meta.status);
-  const state = await readLiveView(runtime.config, runId, { active, by: principal.user });
+  // The watch heartbeat makes the worker compute diffs inside the sandbox for
+  // this run. A person's read refreshes it, as it always has; a scoped API
+  // token's read causes no write, so it is answered with what the worker last
+  // recorded for the people who are watching.
+  const state = await readLiveView(runtime.config, runId, { active, by: principal.user, watch: mayCauseReadSideEffects(principal) });
   const body: LiveViewBody = { ...state, active, servedAt: new Date().toISOString() };
-  return json(200, body);
-}
-
-function json(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+  return contentJson(principal, body);
 }

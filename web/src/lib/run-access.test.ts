@@ -307,11 +307,14 @@ test("every answered read by a scoped token leaves an audit row naming the token
     [
       [tokA.token.id, "run-a", "content"], // findings
       [tokA.token.id, "run-a", "content"], // thread
+      // The thread serves the child's summary and steering notes too
+      // (fix round: every run whose content is served is a read of it).
+      [tokA.token.id, "run-a2", "content"],
       [tokA.token.id, "run-a", "content"], // live
       [tokA.token.id, "run-a", "content"], // workspace
       [tokA.token.id, "run-a", "content"], // artifact
     ],
-    "one row per answered read, and only those",
+    "one row per run whose content each answered read served, and only those",
   );
   for (const row of rows) assert.ok(Number.isFinite(Date.parse(row.at)), `${row.at} is an instant`);
   assert.ok(!rows.some((r) => r.runId.startsWith("run-b")), "a refused read is not a read");

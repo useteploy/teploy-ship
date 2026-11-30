@@ -3,12 +3,11 @@ import type { ShipRuntime } from "teploy-ship/runtime";
 
 import { runThread, threadViewEnabled } from "../../../../lib/thread-chain.server.js";
 import type { ThreadView } from "../../../../lib/thread-chain.server.js";
-import { currentUser } from "../../../../lib/session.server.js";
 import type { Principal } from "../../../../lib/session.server.js";
 import { shipRuntime } from "../../../../lib/store.server.js";
 import { requireRouteRole } from "../../../../lib/route-access.server.js";
 import { mayViewRun, runRepoOf } from "../../../../lib/run-access.server.js";
-import { authorizeRunRead } from "../../../../lib/run-read.server.js";
+import { auditReads, contentJson, authorizeRunRead, json } from "../../../../lib/run-read.server.js";
 
 export const config = { mode: "app" };
 
@@ -36,12 +35,11 @@ export const config = { mode: "app" };
  * 404 an unknown run gets. A chain can cross repositories (a parent link, a
  * fork), so for a token every member is checked the same way and the ones it
  * may not view are left out — the chain is cut there, not shortened in a way
- * that names them.
+ * that names them. Every member the chain does serve is a read, and is
+ * recorded as one.
  */
 export async function loader({ request, params }: LoaderArgs): Promise<Response> {
-  await requireRouteRole(request, "/api/runs/:id/thread", "loader");
-  const principal = await currentUser(request);
-  if (principal === null) return json(401, { error: "unauthorized — send Authorization: Bearer <SHIP_WEB_TOKEN>" });
+  const principal = await requireRouteRole(request, "/api/runs/:id/thread", "loader");
   if (!threadViewEnabled()) {
     return json(503, { error: "thread view is not enabled — clear SHIP_THREAD_VIEW or set it on" });
   }
@@ -49,6 +47,13 @@ export async function loader({ request, params }: LoaderArgs): Promise<Response>
   if (runId === "") return json(400, { error: "run id is required" });
 
   const runtime = await shipRuntime();
+  // A chain that cannot be walked (a missing run-started in an ancestor, say)
+  // is an honest 500-shaped answer, not a wrong chain. The reason names runs
+  // ("Conversation history is missing run …") — a person gets it, a scoped
+  // API token gets the fact without the names: it may not read those runs.
+  const walkFailed = (error: unknown): Response =>
+    json(500, principal.token === undefined ? { error: `thread could not be read: ${error instanceof Error ? error.message : String(error)}` } : { error: "thread could not be read" });
+
   // The run-access gate (run-read.server.ts), before the chain is walked.
   const gate = await authorizeRunRead({ runtime }, principal, runId, "content", {
     notFound: () => json(404, { error: `no such run: ${runId}` }),
@@ -62,19 +67,21 @@ export async function loader({ request, params }: LoaderArgs): Promise<Response>
     const cached = gate.run.events.length > 0 ? gate.run.events : undefined;
     thread = await runThread({ ...runtime, store: { load: (id: string) => (id === runId && cached !== undefined ? Promise.resolve(cached) : runtime.store.load(id)) } }, runId);
   } catch (error) {
-    // A chain that cannot be read (a missing run-started in an ancestor,
-    // say) is an honest 500-shaped answer, not a wrong chain.
-    return json(500, { error: `thread could not be read: ${error instanceof Error ? error.message : String(error)}` });
+    return walkFailed(error);
   }
   if (thread === null) return json(404, { error: `no such run: ${runId}` });
   if (principal.token !== undefined) {
     try {
       thread = await viewableThread(runtime, thread, principal);
     } catch (error) {
-      return json(500, { error: `thread could not be read: ${error instanceof Error ? error.message : String(error)}` });
+      return walkFailed(error);
     }
   }
-  return json(200, thread);
+  // The chain serves every member's summary, steering notes and questions:
+  // each member other than the one asked for was read as much as it was.
+  const refused = await auditReads({ runtime }, principal, "content", thread.runs.map((run: { runId: string }) => run.runId).filter((id: string) => id !== runId));
+  if (refused !== null) return refused;
+  return contentJson(principal, thread);
 }
 
 /**
@@ -103,10 +110,6 @@ async function viewableThread(runtime: ShipRuntime, thread: ThreadView, principa
     });
   const root = shown(thread.root) ? thread.root : (runs[0]?.runId ?? thread.run);
   return { ...thread, runs, root };
-}
-
-function json(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 }
 
 // A route with only server handlers still needs a default export or the router

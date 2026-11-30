@@ -39,6 +39,27 @@ import { repoSlug } from "../../../dist/repository-reference.js";
  * read: an audited credential is never used unaudited. A person's read
  * records nothing — the session is the record — and a refused read records
  * nothing, so the audit table holds answered reads, not an attacker's guesses.
+ *
+ * A content read serves more than one run when the run has ancestors: the
+ * thread's earlier runs come with their task and conversation. Each run whose
+ * content is served is a read of that run, and is recorded as one.
+ *
+ * ## Content leaves through one door
+ *
+ * `contentJson` is the only way a route answers run content. For a scoped
+ * token it redacts every string (`scrubDeep`: the pattern rules and this
+ * process's own secret values — the master token among them); for a person
+ * the answer is what it always was. The independent review found `/result`
+ * scrubbing while `/workspace` served the same run's log to the same token
+ * verbatim, master credential included; one function is what keeps that from
+ * drifting apart again.
+ *
+ * ## A token's read causes no write
+ *
+ * A person reading a run page may cause two writes: a forge refresh the worker
+ * performs, and a live-view heartbeat that keeps the worker computing diffs.
+ * Both are side effects a read-only credential must not have, so they are
+ * gated on the principal being a person (run-data.server.ts, live-view.server.ts).
  */
 
 export interface RunReadDeps {
@@ -69,6 +90,33 @@ export function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 }
 
+/**
+ * THE way a route answers run CONTENT — task text, conversation, diffs,
+ * output, logs, findings, a thread. For a scoped API token every string in
+ * the body is redacted (`scrubDeep`: the shapes redact.ts knows, and this
+ * process's own secret values, the master `SHIP_WEB_TOKEN` among them) and
+ * bounded; for a person the body is served as it is.
+ *
+ * No content route builds its own JSON body. `/result`, `/workspace`,
+ * `/findings`, `/thread` and `/live` all pass through here, which is the
+ * whole point: when `/workspace` serialised itself, it served a run's log to
+ * a read-only token with a printed master credential in it, verbatim, while
+ * `/result` scrubbed the same text (independent review, lane 1.3a).
+ */
+export function contentJson(user: Pick<Principal, "token">, body: unknown, status = 200): Response {
+  return json(status, user.token === undefined ? body : scrubDeep(body));
+}
+
+/**
+ * Whether a caller may cause the two writes a run-page read has always
+ * caused: a forge refresh the worker performs, and a live-view heartbeat that
+ * keeps the worker computing diffs inside the sandbox. A session and the
+ * master token may; a scoped API token reads and nothing else.
+ */
+export function mayCauseReadSideEffects(user: Pick<Principal, "token">): boolean {
+  return user.token === undefined;
+}
+
 /** Whether `user` may read this already-loaded run, and which repository decided it. */
 export async function mayReadRun(
   user: Principal,
@@ -95,9 +143,29 @@ export async function recordRead(
   user: Principal,
   read: Omit<ReadAuditEntry, "tokenId">,
 ): Promise<void> {
+  return recordReads(runtime, user, [read], read.at);
+}
+
+/** The same for several runs at one instant — a content read that served a whole thread. All rows or none are attempted in order; the first failure throws. */
+export async function recordReads(
+  runtime: Partial<Pick<ShipRuntime, "readAudit">>,
+  user: Principal,
+  reads: ReadonlyArray<Omit<ReadAuditEntry, "tokenId" | "at">>,
+  at: string,
+): Promise<void> {
   if (user.token === undefined) return;
   if (runtime.readAudit === undefined) throw new Error("read audit store is not available");
-  await runtime.readAudit.record({ ...read, tokenId: user.token.id });
+  for (const read of reads) await runtime.readAudit.record({ ...read, tokenId: user.token.id, at });
+}
+
+/** Record that `user` read each of these runs at `view`. A person records nothing. Returns the refusal to answer if a row cannot be written, else null. */
+export async function auditReads(deps: Pick<RunReadDeps, "runtime" | "now">, user: Principal, view: ReadView, runIds: readonly string[]): Promise<Response | null> {
+  try {
+    await recordReads(deps.runtime, user, runIds.map((runId) => ({ runId, view })), new Date((deps.now ?? Date.now)()).toISOString());
+    return null;
+  } catch {
+    return readAuditUnavailable();
+  }
 }
 
 export type RunReadGate = { ok: true; run: LoadedRun & { repo: string | undefined } } | { ok: false; response: Response };
@@ -160,16 +228,24 @@ const UNFINISHED_OUTCOMES: ReadonlySet<string> = new Set(["max-steps", "stuck", 
  * which is what lets a `runs:status` token be handed to a status board
  * without also handing it the repository's business. Who asked for the run
  * and who approved it are people, not status, and are left out too.
+ *
+ * Nothing here is passed through on trust. Each value is read from the run's
+ * metadata or log, which a person, a project setting or a hand-edited store
+ * can fill with anything, and is carried only if it is a value this view can
+ * vouch for: a member of a closed vocabulary, an identifier in a known
+ * charset, a commit, an instant. Anything else is omitted — never echoed.
+ * (The independent review found a branch a person had named
+ * `fix/leak-of-customer-globex-contract-terms` in a status-only payload.)
  */
 export interface RunStatusView {
   runId: string;
-  /** The `owner/name` slug, or null for a workspace-only run. */
+  /** The `owner/name` slug, or null for a workspace-only run or one whose slug is not an identifier. */
   repo: string | null;
-  /** The recorded state (queued, running, waiting, sleeping, retrying, wake, cancelling, completed, failed, cancelled). */
+  /** A recorded state (queued, running, waiting, sleeping, retrying, wake, cancelling, completed, failed, cancelled), or "unknown". */
   state: string;
-  /** The decision a waiting run is parked on (its event name). */
+  /** The decision a waiting run is parked on, when its name is an identifier (`plan-approval`, `approve-merge`, `turn-2-ask`). */
   waitingOn?: string;
-  /** How the agent's work ended, when it did: finished, max-steps, stuck, settled, error, budget-exhausted, plan-rejected. */
+  /** How the agent's work ended, when it did and it is a known ending: finished, max-steps, stuck, settled, error, budget-exhausted, plan-rejected. */
   outcome?: string;
   /** Present only when the run ended without a result. Its message is content, on the result view. */
   error?: { class: RunErrorClass; step?: string };
@@ -177,13 +253,20 @@ export interface RunStatusView {
   updatedAt: string;
   claimedAt?: string;
   finishedAt?: string;
-  model: string;
-  harness: string;
+  /** The model reference, when it is one (no spaces, no markup). */
+  model?: string;
+  /** The harness id (`native`, `claude-code`), when it is one. */
+  harness?: string;
   mode?: string;
   parentRunId?: string;
   taskRootRunId?: string;
+  /** The pull request's number, and its link when that link is on the run's own forge. */
   pr?: { number?: number; url?: string };
-  branch?: { name?: string; base?: string; checkedOut?: string; pushed?: string };
+  /**
+   * Only when the run worked on Ship's own work branch, `ship/<runId>` — the
+   * one branch name that is not a person's choice. Its commits, never a base.
+   */
+  branch?: { name: string; checkedOut?: string; pushed?: string };
   turns?: number;
   /**
    * Read from the run's log, so absent where the log was not read (a list
@@ -192,6 +275,60 @@ export interface RunStatusView {
    */
   cost?: { usd: number; priced: boolean; unpriced: boolean };
   usage?: { inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number };
+}
+
+// ── What the status view may carry ───────────────────────────────────────
+
+/** The states the worker and the dashboard record. Anything else reads as "unknown". */
+const RUN_STATES: ReadonlySet<string> = new Set(["queued", "running", "waiting", "sleeping", "retrying", "wake", "cancelling", "completed", "failed", "cancelled"]);
+/** The endings the workflow records on a completed run (explain.ts's ladder). */
+const RUN_OUTCOMES: ReadonlySet<string> = new Set(["finished", "max-steps", "stuck", "settled", "error", "budget-exhausted", "plan-rejected"]);
+/** The modes a run is enqueued in (DurableAgentInput.mode). */
+const RUN_MODES: ReadonlySet<string> = new Set(["fix", "scan"]);
+/** A run id as the stores accept them (file-store.ts assertSafeId). */
+const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+/** A recorded step or park name — `turn-3-exec`, `plan-approval`, `approve-merge`, `ship-upgrade-hold`: lower-case words and hyphens, nothing else. */
+const RECORD_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+/** A model reference an operator chose (`zai/glm-5.3`, `anthropic/claude-sonnet-4`): no spaces, no markup. */
+const MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$/;
+/** A harness id (`native`, `claude-code`), or several attempts joined with " / ". */
+const HARNESS = /^[A-Za-z0-9][A-Za-z0-9._-]*(?: \/ [A-Za-z0-9][A-Za-z0-9._-]*)*$/;
+/** An `owner/name` slug, as repoSlug records it. */
+const REPO_SLUG = /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*$/;
+/** An RFC 3339 instant and nothing else: a date, a time, no text around it. */
+const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function oneOf(value: unknown, allowed: ReadonlySet<string>): string | undefined {
+  return typeof value === "string" && allowed.has(value) ? value : undefined;
+}
+
+/** A value that is an identifier of the given shape: bounded, no control characters, and matching. */
+function identifier(value: unknown, shape: RegExp, max = 128): string | undefined {
+  if (typeof value !== "string" || value.length === 0 || value.length > max) return undefined;
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(value)) return undefined;
+  return shape.test(value) ? value : undefined;
+}
+
+function instantOf(value: unknown): string | undefined {
+  return typeof value === "string" && INSTANT.test(value) && Number.isFinite(Date.parse(value)) ? value : undefined;
+}
+
+/**
+ * A recorded link, carried only when it is an http(s) link on the same origin
+ * as the run's own repository — a pull request link belongs to the forge the
+ * run pushed to, and a link anywhere else is somebody's text, not a fact.
+ */
+function linkOnRepoForge(link: string | undefined, repoReference: unknown): string | undefined {
+  if (link === undefined || !/^https?:\/\//.test(link) || typeof repoReference !== "string") return undefined;
+  try {
+    const target = new URL(link);
+    const home = new URL(repoReference);
+    if (target.username !== "" || target.password !== "") return undefined;
+    return target.host === home.host ? target.href : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -240,8 +377,12 @@ function errorOf(meta: RunMeta | null, events: readonly WorkflowEvent[]): RunSta
   if (lastOf(events, "run-cancelled") !== undefined) return { class: "cancelled" };
   if (outcome !== undefined && UNFINISHED_OUTCOMES.has(outcome)) return { class: outcome as RunErrorClass };
   // A failed step the run then got past (a resume) is history, not an ending.
+  // The step is named only when its name is a recorded identifier.
   const failedStep = lastOf(events, "step-failed");
-  if (failedStep !== undefined && outcome === undefined) return { class: "step-failed", step: failedStep.name ?? "(unnamed step)" };
+  if (failedStep !== undefined && outcome === undefined) {
+    const step = identifier(failedStep.name, RECORD_NAME, 80);
+    return step === undefined ? { class: "step-failed" } : { class: "step-failed", step };
+  }
   if (meta?.status === "failed") return { class: "failed" };
   return undefined;
 }
@@ -275,9 +416,11 @@ function errorText(events: readonly WorkflowEvent[], error: NonNullable<RunStatu
  * the log are simply absent, and a caller reads them from the single-run
  * status endpoint.
  *
- * `lineage` (for a scoped API token) decides whether a parent, root or other
- * run reference may be named; a reference to a run the caller cannot read is
- * left out.
+ * Every value is carried only if it is one this view can vouch for (see the
+ * interface): a member of a closed vocabulary, an identifier, a commit, an
+ * instant. Anything else is omitted, never echoed. `lineage` (for a scoped
+ * API token) decides whether a parent or root may be named; a reference to a
+ * run the caller cannot read is left out.
  */
 export async function runStatusView(runId: string, loaded: LoadedRun, lineage?: (runId: string) => Promise<boolean>): Promise<RunStatusView> {
   const { meta, events } = loaded;
@@ -289,12 +432,27 @@ export async function runStatusView(runId: string, loaded: LoadedRun, lineage?: 
   const terminal = lastOf(events, "run-completed") ?? lastOf(events, "run-failed") ?? lastOf(events, "run-cancelled");
   const error = errorOf(meta, events);
   const setup = obj(obj(events.find((e) => e.type === "step-completed" && e.name === "repo-setup")?.data).result);
-  const named = async (id: string | undefined): Promise<string | undefined> => (id === undefined || lineage === undefined || (await lineage(id)) ? id : undefined);
-  const parent = text(input.parentRunId);
-  const root = text(obj(started?.data).taskRootRunId);
-  const number = typeof facts.pr?.number === "number" && facts.pr.number > 0 ? facts.pr.number : /^\d+$/.test(outcome.pr ?? "") ? Number(outcome.pr) : undefined;
-  const prUrl = text(facts.pr?.url) ?? (/^https?:\/\//.test(outcome.pr ?? "") ? outcome.pr : undefined);
+  const named = async (id: string | undefined): Promise<string | undefined> => {
+    const valid = identifier(id, RUN_ID);
+    return valid === undefined || lineage === undefined || (await lineage(valid)) ? valid : undefined;
+  };
+  const state = oneOf(meta?.status, RUN_STATES) ?? "unknown";
+  const waitingOn = state === "waiting" ? identifier(meta?.eventName, RECORD_NAME, 80) : undefined;
+  const model = identifier(meta?.model, MODEL) ?? identifier(input.model, MODEL);
+  const harness = identifier(harnessLabel(events), HARNESS);
+  const mode = oneOf(input.mode, RUN_MODES);
+  const outcomeName = oneOf(text(obj(obj(completed?.data).output).status), RUN_OUTCOMES);
+  const number = typeof facts.pr?.number === "number" && Number.isSafeInteger(facts.pr.number) && facts.pr.number > 0 ? facts.pr.number : /^\d+$/.test(outcome.pr ?? "") ? Number(outcome.pr) : undefined;
+  const prUrl = linkOnRepoForge(text(facts.pr?.url) ?? outcome.pr, input.repo);
   const pushed = facts.push?.kind === "pushed" ? commit(facts.push.sha) : undefined;
+  const checkedOut = commit(setup.headSha);
+  // Ship names its own work branch after the run (git.ts: `ship/${runId}`).
+  // Every other branch name — a pull request's, a person's — is free text.
+  const ownBranch = text(setup.branch) === `ship/${runId}`;
+  const claimedAt = instantOf(meta?.claimedAt);
+  const finishedAt = terminal === undefined ? undefined : instantOf(terminal.at);
+  const createdAt = instantOf(meta?.createdAt) ?? instantOf(events[0]?.at) ?? instantOf(meta?.updatedAt) ?? "";
+  const updatedAt = instantOf(meta?.updatedAt) ?? instantOf(events[events.length - 1]?.at) ?? createdAt;
   let turns: number | undefined;
   for (const event of events) {
     if (event.type !== "step-completed") continue;
@@ -303,36 +461,53 @@ export async function runStatusView(runId: string, loaded: LoadedRun, lineage?: 
   }
   // A harness that counted its own turns records the number (audit.ts reads the same field).
   const recordedTurns = obj(obj(completed?.data).output).turns;
-  if (typeof recordedTurns === "number" && Number.isFinite(recordedTurns)) turns = Math.max(turns ?? 0, recordedTurns);
+  if (typeof recordedTurns === "number" && Number.isSafeInteger(recordedTurns) && recordedTurns >= 0) turns = Math.max(turns ?? 0, recordedTurns);
   const cost = costUSD(meta?.model ?? "", outcome.usage);
+  // A cost is a non-negative number or it is not known. (A usage record
+  // with malformed counts would make this NaN, which JSON renders as null.)
+  const costUsd = Number.isFinite(cost) && cost >= 0 ? cost : undefined;
+  const count = (value: unknown): number | undefined => (typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined);
+  // Token counts are reported only when the record holds counts. Malformed
+  // ones would otherwise read as "zero tokens", which is a claim the log
+  // did not make.
+  const recorded = outcome.usage;
+  const usage =
+    recorded !== undefined && count(recorded.inputTokens) !== undefined && count(recorded.outputTokens) !== undefined
+      ? {
+          inputTokens: recorded.inputTokens,
+          outputTokens: recorded.outputTokens,
+          ...(count(recorded.cacheReadTokens) !== undefined ? { cacheReadTokens: recorded.cacheReadTokens } : {}),
+          ...(count(recorded.cacheWriteTokens) !== undefined ? { cacheWriteTokens: recorded.cacheWriteTokens } : {}),
+        }
+      : undefined;
+  const parent = await named(text(input.parentRunId));
+  const root = await named(text(obj(started?.data).taskRootRunId));
   const view: RunStatusView = {
     runId,
-    repo: repoOfRun(meta, events) ?? null,
-    state: meta?.status ?? "unknown",
-    ...(meta?.status === "waiting" && meta.eventName !== undefined ? { waitingOn: meta.eventName } : {}),
-    ...(text(obj(obj(completed?.data).output).status) !== undefined ? { outcome: text(obj(obj(completed?.data).output).status) } : {}),
+    repo: identifier(repoOfRun(meta, events), REPO_SLUG) ?? null,
+    state,
+    ...(waitingOn !== undefined ? { waitingOn } : {}),
+    ...(outcomeName !== undefined ? { outcome: outcomeName } : {}),
     ...(error !== undefined ? { error } : {}),
-    createdAt: meta?.createdAt ?? events[0]?.at ?? "",
-    updatedAt: meta?.updatedAt ?? events[events.length - 1]?.at ?? meta?.createdAt ?? "",
-    ...(meta?.claimedAt !== undefined ? { claimedAt: meta.claimedAt } : {}),
-    ...(terminal !== undefined ? { finishedAt: terminal.at } : {}),
-    model: meta?.model ?? text(input.model) ?? "",
-    harness: harnessLabel(events),
-    ...(text(input.mode) !== undefined ? { mode: text(input.mode) } : {}),
-    ...(parent !== undefined ? { parentRunId: await named(parent) } : {}),
-    ...(root !== undefined ? { taskRootRunId: await named(root) } : {}),
+    createdAt,
+    updatedAt,
+    ...(claimedAt !== undefined ? { claimedAt } : {}),
+    ...(finishedAt !== undefined ? { finishedAt } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(harness !== undefined ? { harness } : {}),
+    ...(mode !== undefined ? { mode } : {}),
+    ...(parent !== undefined ? { parentRunId: parent } : {}),
+    ...(root !== undefined ? { taskRootRunId: root } : {}),
     ...(number !== undefined || prUrl !== undefined ? { pr: { ...(number !== undefined ? { number } : {}), ...(prUrl !== undefined ? { url: prUrl } : {}) } } : {}),
-    ...(text(setup.branch) !== undefined || text(setup.base) !== undefined || commit(setup.headSha) !== undefined || pushed !== undefined
-      ? { branch: { ...(text(setup.branch) !== undefined ? { name: text(setup.branch) } : {}), ...(text(setup.base) !== undefined ? { base: text(setup.base) } : {}), ...(commit(setup.headSha) !== undefined ? { checkedOut: commit(setup.headSha) } : {}), ...(pushed !== undefined ? { pushed } : {}) } }
+    ...(ownBranch
+      ? { branch: { name: `ship/${runId}`, ...(checkedOut !== undefined ? { checkedOut } : {}), ...(pushed !== undefined ? { pushed } : {}) } }
       : {}),
     ...(turns !== undefined && turns > 0 ? { turns } : {}),
     // Cost is the log's to tell: without the log it is unknown, not zero.
-    ...(events.length > 0
-      ? { cost: { usd: cost, priced: isPricedModel(meta?.model ?? "") || typeof outcome.usage?.costUSD === "number", unpriced: outcome.usage?.priced === false } }
+    ...(events.length > 0 && costUsd !== undefined
+      ? { cost: { usd: costUsd, priced: isPricedModel(meta?.model ?? "") || typeof outcome.usage?.costUSD === "number", unpriced: outcome.usage?.priced === false } }
       : {}),
-    ...(outcome.usage !== undefined
-      ? { usage: { inputTokens: outcome.usage.inputTokens, outputTokens: outcome.usage.outputTokens, ...(outcome.usage.cacheReadTokens !== undefined ? { cacheReadTokens: outcome.usage.cacheReadTokens } : {}), ...(outcome.usage.cacheWriteTokens !== undefined ? { cacheWriteTokens: outcome.usage.cacheWriteTokens } : {}) } }
-      : {}),
+    ...(usage !== undefined ? { usage } : {}),
   };
   return view;
 }
@@ -395,7 +570,7 @@ export function scrubDeep<T>(value: T, key = ""): T {
 
 // ── The endpoints ────────────────────────────────────────────────────────
 
-/** GET /api/runs/:id — the status view. */
+/** GET /api/runs/:id — the status view. Identifiers, states and numbers only; nothing to redact. */
 export async function runStatusResponse(deps: RunReadDeps, user: Principal, runId: string): Promise<Response> {
   const gate = await authorizeRunRead(deps, user, runId, "status", { events: true });
   if (!gate.ok) return gate.response;
@@ -403,13 +578,17 @@ export async function runStatusResponse(deps: RunReadDeps, user: Principal, runI
   return json(200, view);
 }
 
-/** GET /api/runs/:id/result — the status view and the content view, redacted. */
+/** GET /api/runs/:id/result — the status view and the content view, redacted for a scoped token. */
 export async function runResultResponse(deps: RunReadDeps, user: Principal, runId: string): Promise<Response> {
   const gate = await authorizeRunRead(deps, user, runId, "content", { events: true });
   if (!gate.ok) return gate.response;
   const status = await runStatusView(runId, gate.run, await lineageRule(deps, user));
-  const content = scrubDeep(await runContentView(deps, user, runId, gate.run));
-  return json(200, { status, content });
+  const content = await runContentView(deps, user, runId, gate.run);
+  // The result carries the thread's earlier runs with their task and
+  // conversation: each of those was read as much as the run itself was.
+  const refused = await auditReads(deps, user, "content", content.ancestors.map((ancestor) => ancestor.runId));
+  if (refused !== null) return refused;
+  return contentJson(user, { status, content });
 }
 
 /** For a scoped API token, the rule that keeps a lineage reference only when it may be followed. Nothing for a person. */
@@ -437,6 +616,11 @@ function queryInt(raw: string | null, fallback: number): number {
  * Every run is subject to the same access rule as the single-run reads, so a
  * scoped API token's list holds only the runs on its allowlisted
  * repositories — and, being a read of each, is audited for each.
+ *
+ * The answer counts nothing but the caller's own runs: `total` is the number
+ * it may read. It used to carry `scanned`, the number of runs looked at in
+ * all, so `scanned - total` was a count of other repositories' runs and moved
+ * whenever one of them launched (independent review, lane 1.3a).
  */
 export async function runListResponse(deps: RunReadDeps, user: Principal, query: URLSearchParams): Promise<Response> {
   const rawLimit = queryInt(query.get("limit"), RUN_LIST_DEFAULT_LIMIT);
@@ -472,5 +656,5 @@ export async function runListResponse(deps: RunReadDeps, user: Principal, query:
     return readAuditUnavailable();
   }
   const runs = await Promise.all(page.map((meta) => runStatusView(meta.runId, { meta, events: [] })));
-  return json(200, { runs, total: visible.length, offset, limit, scanned: metas.length });
+  return json(200, { runs, total: visible.length, offset, limit });
 }

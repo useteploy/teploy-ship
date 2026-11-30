@@ -44,7 +44,7 @@ import { threadViewEnabled } from "./thread-chain.server.js";
 import { liveViewEnabled } from "./live-view.server.js";
 import { mayViewRun, runRepoOf } from "./run-access.server.js";
 import type { MayViewRun } from "./run-access.server.js";
-import { mayReadRun, readAuditUnavailable, recordRead } from "./run-read.server.js";
+import { auditReads, mayCauseReadSideEffects, mayReadRun, readAuditUnavailable, recordRead } from "./run-read.server.js";
 import type { ThreadHistoryOptions } from "./workspace.server.js";
 
 /** What a caller may vary about `runData`. Both fields are test seams; production passes none. */
@@ -312,11 +312,19 @@ export async function runData({ params, request }: { params: { id: string }; req
     const planSupported = projectError === null && (currentProject?.harness ?? process.env.SHIP_HARNESS ?? "native") === "native";
     const facts = verificationFactsFromEvents(events);
     const reviewedHead = (started?.data as any)?.input?.mode === "scan" ? (events.find(e => e.type === "step-completed" && e.name === "repo-setup")?.data as any)?.result?.headSha : undefined;
-    if (facts.pr || typeof (started?.data as any)?.input?.pr === "number") {
+    // A forge refresh is a request the worker acts on (a forge API call). A
+    // person's page load has always queued one for a run with a pull request;
+    // a scoped API token's read causes no write, so it does not.
+    if (mayCauseReadSideEffects(principal) && (facts.pr || typeof (started?.data as any)?.input?.pr === "number")) {
       await refreshForgeIfStale(runtime, runId, principal.user).catch(() => {});
     }
     const thread = await threadHistory(runtime, runId, mayViewAncestor === undefined ? {} : { mayView: mayViewAncestor });
     const history = thread.history;
+    // The payload serves the thread's earlier runs with their task and
+    // conversation (`ancestors` below): each of those was read as much as
+    // the run itself was, and is recorded before anything is built.
+    const refused = await auditReads({ runtime }, principal, "content", history.slice(0, -1).map((ancestor) => ancestor.runId));
+    if (refused !== null) throw refused;
     const forgeRaw = await runtime.config.get("SHIP_FORGE_STATE_" + runId);
     const forge: WorkspaceReply | null = forgeRaw ? (JSON.parse(forgeRaw) as WorkspaceReply) : null;
     // The reverse link a newer revision left when it removed this run's
