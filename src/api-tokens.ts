@@ -223,12 +223,32 @@ export function tokenAllowsRepo(token: { readonly repos: readonly string[] }, re
 
 /** Whether a token may be used at `now`, judged on the record alone. */
 function isLive(token: ApiToken, now: Date): boolean {
-  if (token.revokedAt !== "") return false;
+  if (isRevoked(token.revokedAt)) return false;
   if (token.expiresAt !== "") {
     const at = Date.parse(token.expiresAt);
     if (!Number.isFinite(at) || at <= now.getTime()) return false;
   }
   return true;
+}
+
+/**
+ * An optional instant as every surface sees it: "" when it is not set — also
+ * when the store held NULL or nothing at all. This store writes "", but a row
+ * anything else writes may not, and a literal NULL must not become a value.
+ */
+const instant = (value: unknown): string => (typeof value === "string" ? value : "");
+
+/**
+ * Has the token been revoked? Judged on "a time is present", never on "equals
+ * the empty string". The independent review found the latter on a real
+ * PostgreSQL: a row with `revoked_at IS NULL` was live and `revoke()` could
+ * not touch it, because both the write and this check keyed on "".
+ */
+const isRevoked = (value: unknown): boolean => typeof value === "string" && value !== "";
+
+/** A stored row in the shape this store keeps, whatever shape it was found in. */
+function normalise(row: StoredApiToken): StoredApiToken {
+  return { ...row, expiresAt: instant(row.expiresAt), lastUsedAt: instant(row.lastUsedAt), revokedAt: instant(row.revokedAt) };
 }
 
 /** Strip the hash for every surface that is not the store itself. */
@@ -271,7 +291,8 @@ export class MemoryApiTokenStore implements ApiTokenStore {
   async revoke(id: string, now = new Date()): Promise<ApiToken | null> {
     const row = this.#rows.get(id);
     if (row === undefined) return null;
-    if (row.revokedAt === "") row.revokedAt = now.toISOString();
+    if (!isRevoked(row.revokedAt)) row.revokedAt = now.toISOString();
+    if (!isRevoked(row.revokedAt)) throw new Error(`token ${id} could not be revoked`);
     return viewOf(row);
   }
 
@@ -289,6 +310,11 @@ export class MemoryApiTokenStore implements ApiTokenStore {
 }
 
 // ── File-backed (single api-tokens.json under the state dir) ─────────────
+//
+// Single-process only, like every file-backed store here: the read-modify-write
+// is serialised by an in-process lock (file-store.ts withFileLock), so two web
+// processes on one state directory can lose each other's change. A deployment
+// with more than one web process runs on the Nucleus or PostgreSQL store.
 
 interface TokensFile {
   tokens: StoredApiToken[];
@@ -303,12 +329,12 @@ export class FileApiTokenStore implements ApiTokenStore {
 
   /** A missing file is the empty store — the first token ever minted. Anything else throws. */
   async #read(): Promise<StoredApiToken[]> {
-    return (await readJsonFile<TokensFile>(this.#file, { tokens: [] })).tokens ?? [];
+    return ((await readJsonFile<TokensFile>(this.#file, { tokens: [] })).tokens ?? []).map(normalise);
   }
 
   async create(input: NewApiToken, now = new Date()): Promise<{ plaintext: string; token: ApiToken }> {
     const minted = buildApiToken(input, now);
-    await updateJsonFile<TokensFile>(this.#file, { tokens: [] }, (current) => ({ tokens: [...(current.tokens ?? []), minted.token] }));
+    await updateJsonFile<TokensFile>(this.#file, { tokens: [] }, (current) => ({ tokens: [...(current.tokens ?? []).map(normalise), minted.token] }));
     return { plaintext: minted.plaintext, token: viewOf(minted.token) };
   }
 
@@ -324,12 +350,16 @@ export class FileApiTokenStore implements ApiTokenStore {
   async revoke(id: string, now = new Date()): Promise<ApiToken | null> {
     let revoked: StoredApiToken | undefined;
     await updateJsonFile<TokensFile>(this.#file, { tokens: [] }, (current) => {
-      revoked = (current.tokens ?? []).find((t) => t.id === id);
+      const rows = (current.tokens ?? []).map(normalise);
+      revoked = rows.find((t) => t.id === id);
+      // An unknown id writes nothing at all — not even the normalised rows.
       if (revoked === undefined) return current;
-      if (revoked.revokedAt === "") revoked.revokedAt = now.toISOString();
-      return current;
+      if (!isRevoked(revoked.revokedAt)) revoked.revokedAt = now.toISOString();
+      return { tokens: rows };
     });
-    return revoked === undefined ? null : viewOf(revoked);
+    if (revoked === undefined) return null;
+    if (!isRevoked(revoked.revokedAt)) throw new Error(`token ${id} could not be revoked`);
+    return viewOf(revoked);
   }
 
   async verify(plaintext: string, now = new Date()): Promise<ApiToken | null> {
@@ -341,9 +371,10 @@ export class FileApiTokenStore implements ApiTokenStore {
 
   async touch(id: string, at = new Date()): Promise<void> {
     await updateJsonFile<TokensFile>(this.#file, { tokens: [] }, (current) => {
-      const row = (current.tokens ?? []).find((t) => t.id === id);
+      const rows = (current.tokens ?? []).map(normalise);
+      const row = rows.find((t) => t.id === id);
       if (row !== undefined) row.lastUsedAt = at.toISOString();
-      return current;
+      return { tokens: rows };
     });
   }
 }
@@ -375,9 +406,6 @@ export const API_TOKEN_COLUMNS = [
  * selecting it and forgetting to strip it.
  */
 const LIST_COLUMNS = "token_id, name, capabilities, repos, expires_at, created_at, created_by, last_used_at, revoked_at";
-
-/** An optional instant: TEXT holding "" rather than NULL (see connect-requests.ts for why). */
-const instant = (value: unknown): string => (typeof value === "string" ? value : "");
 
 function stringList(value: unknown): string[] {
   if (typeof value !== "string" || value === "") return [];
@@ -477,8 +505,23 @@ export class NucleusApiTokenStore implements ApiTokenStore {
     await this.#ensure();
     // Conditional on not-yet-revoked, so two admins revoking at once keep the
     // FIRST time — the one an auditor wants — rather than the last write.
-    await this.#db.exec("UPDATE ship_api_tokens SET revoked_at = $1 WHERE token_id = $2 AND revoked_at = $3", [now.toISOString(), id, ""]);
-    return this.get(id);
+    // "Not yet" has two spellings: the "" this store writes, and a NULL any
+    // other writer may leave. An equality test on "" alone never matches a
+    // NULL (the independent review's finding on a real PostgreSQL).
+    const affected = await this.#db.exec(
+      "UPDATE ship_api_tokens SET revoked_at = $1 WHERE token_id = $2 AND (revoked_at = $3 OR revoked_at IS NULL)",
+      [now.toISOString(), id, ""],
+    );
+    // The affected-row count is what makes this an answer rather than a guess.
+    if (affected === 0) {
+      const existing = await this.get(id);
+      if (existing === null) return null; // no such token
+      if (!isRevoked(existing.revokedAt)) throw new Error(`token ${id} could not be revoked`); // live, and the write did not land
+      return existing; // revoked already; its first time stands
+    }
+    const token = await this.get(id);
+    if (token === null || !isRevoked(token.revokedAt)) throw new Error(`token ${id} could not be revoked`);
+    return token;
   }
 
   async verify(plaintext: string, now = new Date()): Promise<ApiToken | null> {

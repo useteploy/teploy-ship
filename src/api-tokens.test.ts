@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -244,7 +244,8 @@ test("the file store keeps tokens across processes, and its file holds the hash 
  * TABLE raises, an unknown COLUMN in a SELECT projection reads as NULL, and an
  * unknown COLUMN in an UPDATE assignment raises.
  */
-function nucleusPool(options: { existing?: { cols: string[]; rows: Record<string, unknown>[] } } = {}) {
+function nucleusPool(options: { countUpdates?: boolean; dropUpdates?: boolean; existing?: { cols: string[]; rows: Record<string, unknown>[] } } = {}) {
+  const countUpdates = options.countUpdates ?? true;
   const tables = new Map<string, { cols: string[]; rows: Record<string, unknown>[] }>();
   if (options.existing !== undefined) tables.set("ship_api_tokens", options.existing);
   const sql: string[] = [];
@@ -255,14 +256,50 @@ function nucleusPool(options: { existing?: { cols: string[]; rows: Record<string
     return found;
   };
 
-  /** `col = $n` terms joined by AND. A column the table lacks reads as NULL, so it matches nothing. */
-  const where = (t: { cols: string[] }, clause: string, params: unknown[]) => (row: Record<string, unknown>): boolean =>
-    clause.split(/\s+AND\s+/i).every((term) => {
-      const m = /^(\w+) = \$(\d+)$/.exec(term.trim());
-      if (m === null) throw new Error(`fake pool cannot parse predicate: ${term}`);
-      if (!t.cols.includes(m[1]!)) return false;
-      return row[m[1]!] === params[Number(m[2]) - 1];
-    });
+  /** `col = $n` / `col IS NULL` terms joined by AND/OR, with parentheses.
+   * Nucleus's rule for a NULL: `NULL = ''` matches nothing, `col IS NULL` matches it. */
+  const where = (t: { cols: string[] }, clause: string, params: unknown[]): ((row: Record<string, unknown>) => boolean) => {
+    type Pred = (row: Record<string, unknown>, cols: string[]) => boolean;
+    const tokens = clause.match(/\(|\)|\bAND\b|\bOR\b|[A-Za-z_]\w* = \$\d+|[A-Za-z_]\w* IS NULL/g) ?? [];
+    let index = 0;
+    const parseOr = (): Pred => {
+      let left = parseAnd();
+      while (tokens[index] === "OR") {
+        index += 1;
+        const before = left;
+        const right = parseAnd();
+        left = (row, cols) => before(row, cols) || right(row, cols);
+      }
+      return left;
+    };
+    const parseAnd = (): Pred => {
+      let left = parseTerm();
+      while (tokens[index] === "AND") {
+        index += 1;
+        const before = left;
+        const right = parseTerm();
+        left = (row, cols) => before(row, cols) && right(row, cols);
+      }
+      return left;
+    };
+    const parseTerm = (): Pred => {
+      const token = tokens[index++];
+      if (token === undefined) throw new Error(`fake pool cannot parse predicate: ${clause}`);
+      if (token === "(") {
+        const inner = parseOr();
+        if (tokens[index++] !== ")") throw new Error(`fake pool cannot parse predicate: ${clause}`);
+        return inner;
+      }
+      const eq = /^([A-Za-z_]\w*) = \$(\d+)$/.exec(token);
+      if (eq !== null) return (row, cols) => cols.includes(eq[1]!) && row[eq[1]!] !== undefined && row[eq[1]!] === params[Number(eq[2]) - 1];
+      const isNull = /^([A-Za-z_]\w*) IS NULL$/.exec(token);
+      if (isNull !== null) return (row, cols) => cols.includes(isNull[1]!) && (row[isNull[1]!] === null || row[isNull[1]!] === undefined);
+      throw new Error(`fake pool cannot parse predicate term: ${token}`);
+    };
+    const predicate = parseOr();
+    if (index !== tokens.length) throw new Error(`fake pool cannot parse predicate: ${clause}`);
+    return (row) => predicate(row, t.cols);
+  };
 
   const run = (text: string, params: unknown[]): QueryResultLike => {
     const statement = text.replace(/\s+/g, " ").trim();
@@ -294,9 +331,10 @@ function nucleusPool(options: { existing?: { cols: string[]; rows: Record<string
       for (const s of sets) {
         if (!t.cols.includes(s[1]!)) throw new Error(`column "${s[1]}" of relation "${update[1]}" does not exist`);
       }
+      if (options.dropUpdates) return { rows: [], rowCount: 0 };
       const hit = t.rows.filter(where(t, update[3]!, params));
       for (const row of hit) for (const s of sets) row[s[1]!] = params[Number(s[2]) - 1];
-      return { rows: [], rowCount: hit.length };
+      return { rows: [], rowCount: countUpdates ? hit.length : null };
     }
 
     const select = /^SELECT ([\w, ]+|\*) FROM (\w+)(?: WHERE (.+))?$/i.exec(statement);
@@ -376,8 +414,98 @@ test("a Nucleus revocation is decided by the write: an already-revoked row updat
   const again = await nucleus.store.revoke(token.id, new Date(NOW.getTime() + 120_000));
   const revoke = nucleus.sql.find((s) => s.startsWith("UPDATE ship_api_tokens"));
   assert.ok(revoke !== undefined);
-  assert.match(revoke, /WHERE token_id = \$\d+ AND revoked_at = \$\d+/, "not-yet-revoked is part of the filter, not of a prior read");
+  // One statement matches both spellings of "not yet revoked": the "" this
+  // store writes, and the NULL anything else may have left.
+  assert.match(revoke, /WHERE token_id = \$\d+ AND \(revoked_at = \$\d+ OR revoked_at IS NULL\)/, "not-yet-revoked is part of the filter, not of a prior read");
   assert.equal(again?.revokedAt, new Date(NOW.getTime() + 60_000).toISOString());
+});
+
+/** The column values of a token as this store writes them — with `revoked_at` overridden. */
+function storedRow(minted: ReturnType<typeof buildApiToken>, revokedAt: unknown): Record<string, unknown> {
+  const t = minted.token;
+  return {
+    token_id: t.id,
+    name: t.name,
+    token_hash: t.tokenHash,
+    capabilities: JSON.stringify(t.capabilities),
+    repos: JSON.stringify(t.repos),
+    expires_at: t.expiresAt,
+    created_at: t.createdAt,
+    created_by: t.createdBy,
+    last_used_at: t.lastUsedAt,
+    revoked_at: revokedAt,
+  };
+}
+
+test("the Nucleus store revokes a row whose revoked_at is NULL — a row anything but this store left — and matches NULL and '' alike", async () => {
+  // Found by the independent review against a real PostgreSQL: the UPDATE
+  // filtered on `revoked_at = ''`, so a NULL row matched nothing, the write
+  // reported zero rows, and revoke() handed back a token it had not revoked.
+  const minted = buildApiToken(input({ name: "null-row" }), NOW);
+  const at = new Date(NOW.getTime() + 1000);
+  const nucleus = nucleusPool({ existing: { cols: API_TOKEN_COLUMNS, rows: [storedRow(minted, null)] } });
+  assert.ok(await nucleus.store.verify(minted.plaintext, NOW) !== null, "control: unrevoked, so live");
+  assert.equal((await nucleus.store.get(minted.token.id))?.revokedAt, "", "a NULL reads as not-revoked, never as a crash");
+
+  const revoked = await nucleus.store.revoke(minted.token.id, at);
+  assert.equal(revoked?.revokedAt, at.toISOString(), "revoked, not merely handed back");
+  assert.equal(await nucleus.store.verify(minted.plaintext, NOW), null, "and it authenticates nobody from that moment");
+  assert.equal(nucleus.rows()[0]?.revoked_at, at.toISOString(), "the write landed");
+
+  const statement = nucleus.sql.find((s) => s.startsWith("UPDATE ship_api_tokens"))!;
+  assert.match(statement, /SET revoked_at = \$\d+ WHERE token_id = \$\d+ AND \(revoked_at = \$\d+ OR revoked_at IS NULL\)/, "one conditional statement for both spellings");
+
+  assert.equal(await nucleus.store.revoke("no-such-id", at), null, "not found only when the id does not exist");
+  const again = await nucleus.store.revoke(minted.token.id, new Date(at.getTime() + 5000));
+  assert.equal(again?.revokedAt, at.toISOString(), "a second revoke keeps the first time");
+});
+
+test("a Nucleus revocation is judged by what the store holds afterwards, never by a count alone", async () => {
+  // The write did not land (a store that drops it): revoke() must not report
+  // a revocation. The row is still live, and saying "revoked" would leave a
+  // token working that an admin believes is off.
+  const dropped = nucleusPool({ dropUpdates: true });
+  const { token } = await dropped.store.create(input(), NOW);
+  await assert.rejects(dropped.store.revoke(token.id, NOW), /could not be revoked/);
+  assert.equal((await dropped.store.get(token.id))?.revokedAt, "");
+  // An unknown id is still not an error: there is nothing to revoke.
+  assert.equal(await dropped.store.revoke("no-such-id", NOW), null);
+
+  // The write landed but the wire reported no count (exec maps an absent
+  // count to 0): the row itself says it is revoked, and that is the answer.
+  const uncounted = nucleusPool({ countUpdates: false });
+  const minted = await uncounted.store.create(input(), NOW);
+  const at = new Date(NOW.getTime() + 60_000);
+  assert.equal((await uncounted.store.revoke(minted.token.id, at))?.revokedAt, at.toISOString());
+  assert.equal(await uncounted.store.verify(minted.plaintext, NOW), null);
+});
+
+test("the file store revokes a row whose revokedAt is null or absent, and reports not-found only for an id that does not exist", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ship-api-tokens-"));
+  const file = join(dir, "api-tokens.json");
+  const asNull = await new FileApiTokenStore(dir).create(input({ name: "null-row" }), NOW);
+  const asAbsent = await new FileApiTokenStore(dir).create(input({ name: "absent-row" }), NOW);
+  const at = new Date(NOW.getTime() + 1000);
+  // Rewrite the rows the way anything but this store might have left them.
+  const parsed = JSON.parse(await readFile(file, "utf8")) as { tokens: Array<Record<string, unknown>> };
+  for (const row of parsed.tokens) {
+    if (row.name === "null-row") row.revokedAt = null;
+    if (row.name === "absent-row") delete row.revokedAt;
+  }
+  await writeFile(file, JSON.stringify(parsed));
+
+  for (const minted of [asNull, asAbsent]) {
+    const store = new FileApiTokenStore(dir);
+    const shape = minted.token.name;
+    assert.ok(await store.verify(minted.plaintext, NOW) !== null, `${shape}: unrevoked, so live`);
+    assert.equal((await store.get(minted.token.id))?.revokedAt, "", `${shape}: read back as not-revoked, not as a literal null`);
+    const revoked = await store.revoke(minted.token.id, at);
+    assert.equal(revoked?.revokedAt, at.toISOString(), `${shape}: revoked, not merely handed back`);
+    assert.equal(await new FileApiTokenStore(dir).verify(minted.plaintext, NOW), null, `${shape}: and it authenticates nobody after`);
+    assert.equal((await new FileApiTokenStore(dir).revoke(minted.token.id, new Date(at.getTime() + 5000)))?.revokedAt, at.toISOString(), `${shape}: a second revoke keeps the first time`);
+  }
+  assert.equal(await new FileApiTokenStore(dir).revoke("no-such-id", at), null, "not found only when the id does not exist");
+  assert.ok(!JSON.stringify(await new FileApiTokenStore(dir).list()).includes('"revokedAt":null'), "the normalised rows are what is written back");
 });
 
 test("a Nucleus table behind the DDL fails loud on the write, because the read of it cannot fail", async () => {
