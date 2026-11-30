@@ -73,6 +73,8 @@ import { FileLiveStore, NucleusLiveStore } from "./live.js";
 import type { LiveStore } from "./live.js";
 import { FileUserStore, NucleusUserStore } from "./users.js";
 import type { UserStore } from "./users.js";
+import { FileApiTokenStore, NucleusApiTokenStore } from "./api-tokens.js";
+import type { ApiTokenStore } from "./api-tokens.js";
 import { FileDeliveryLog, NucleusDeliveryLog } from "./deliveries.js";
 import type { DeliveryLog } from "./deliveries.js";
 import type { Actor } from "./actor.js";
@@ -283,6 +285,21 @@ export { FileOutbox, NucleusOutbox, flushOutbox, notificationId } from "./outbox
 export { FileDeliveryLog, NucleusDeliveryLog, DELIVERY_TTL_S } from "./deliveries.js";
 export type { UserStore, ShipUser, UserView, Role } from "./users.js";
 export { validatePassword, validateUsername } from "./users.js";
+export type { ApiToken, ApiTokenStore, NewApiToken, TokenCapability, TokenGrant } from "./api-tokens.js";
+export {
+  FileApiTokenStore,
+  MemoryApiTokenStore,
+  NucleusApiTokenStore,
+  TOKEN_CAPABILITIES,
+  TOKEN_PREFIX,
+  hashApiToken,
+  looksLikeApiToken,
+  normalizeCapabilities,
+  normalizeRepoAllowlist,
+  normalizeTokenName,
+  tokenAllowsRepo,
+  tokenMay,
+} from "./api-tokens.js";
 export { BOOTSTRAP_ADMIN_CLAIM_KEY, bootstrapAdmin } from "./bootstrap-admin.js";
 export type { BootstrapAdminResult, BootstrapAdminOutcome, BootstrapRuntime } from "./bootstrap-admin.js";
 export type { Actor, ActorKind } from "./actor.js";
@@ -494,6 +511,13 @@ export interface ShipRuntime {
   live: LiveStore;
   /** Local dashboard accounts + roles (Teploy RBAC contract). */
   users: UserStore;
+  /**
+   * Scoped API tokens (lane 1.3a): named, hashed, repo-scoped READ
+   * credentials for scripts and agents. Required like `users`, because
+   * authenticating one must fail closed: a runtime without the store cannot
+   * verify a bearer, and answers unauthenticated rather than guessing.
+   */
+  apiTokens: ApiTokenStore;
   /** Seen webhook deliveries — replay protection for the public hook routes. */
   deliveries: DeliveryLog;
   /**
@@ -558,6 +582,7 @@ export function fileRuntime(): ShipRuntime {
     steer: new FileSteerStore(),
     live: new FileLiveStore(),
     users: new FileUserStore(),
+    apiTokens: new FileApiTokenStore(),
     deliveries: new FileDeliveryLog(),
     outbox: new FileOutbox(),
     deliveryRecords: new FileDeliveryStore(),
@@ -688,6 +713,7 @@ export async function nucleusRuntime(
     steer: new NucleusSteerStore(db),
     live: new NucleusLiveStore(db),
     users: new NucleusUserStore(db),
+    apiTokens: new NucleusApiTokenStore(db),
     deliveries: new NucleusDeliveryLog(db),
     outbox: new NucleusOutbox(db),
     deliveryRecords: new NucleusDeliveryStore(db),
