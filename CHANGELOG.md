@@ -4,6 +4,8 @@ All notable changes to Teploy Ship are recorded here.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-11-30
+
 ### Security
 - **A signed-in editor could make themselves an admin, and a viewer could read
   Settings, by percent-encoding one letter of the path** (`POST /%73ettings`).
