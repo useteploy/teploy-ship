@@ -87,7 +87,9 @@ The list takes `limit` (default 20, at most 100), `offset`, `repo` and
 `state`. It reads run metadata only, so a list item carries the fields the
 metadata records; cost, outcome, error, pull request and branch come from the
 run's log and are on the single-run status. The 500 most recent runs are
-scanned.
+looked at to find the caller's. The answer is `runs`, `total`, `offset` and
+`limit`, and `total` counts only the runs the caller may read: a token
+learns nothing about runs outside its allowlist, not how many there are.
 
 ```sh
 curl -sS "$SHIP_URL/api/runs?repo=acme/api&state=failed&limit=5" \
@@ -110,6 +112,23 @@ Every field is an identifier, a state, a time or a number. Nothing a run
 the repository's business or a person's activity. A `runs:status` token never
 receives a content field — asserted on the serialized payload by the tests.
 
+**No free text, on trust.** Each value is read from the run's metadata or
+log, which a person, a project setting or a hand-edited store can fill with
+anything, so it is carried only when it is something the view can vouch for
+and is omitted otherwise — never passed through:
+
+- `state` is one of the recorded states, or `unknown`; `outcome` one of the
+  known endings; `mode` is `fix` or `scan`.
+- `model` and `harness` must look like references (no spaces, no markup).
+- `waitingOn` and a failed step's name must be recorded identifiers
+  (`plan-approval`, `approve-merge`, `turn-2-ask`).
+- `branch` appears only for Ship's own work branch, `ship/<runId>`, with its
+  commits. Any other branch — a pull request's, a person's — is someone's
+  choice of words, so the field is left out. A `base` branch is never carried.
+- `pr` carries the pull request's number; its link only when it is on the
+  run's own forge.
+- Times must be instants, lineage references must be run ids.
+
 ### The content view
 
 What a run *said*, beside the status view in `/result`: `task`, `plan`,
@@ -123,15 +142,25 @@ does. A token with `runs:content` may also read the older content routes:
 `/api/runs/<id>/live`, `/thread`, `/workspace`, `/findings` and
 `/api/artifacts/<id>`.
 
+**Every content route redacts the same way.** `/result`, `/workspace`,
+`/thread`, `/findings` and `/live` all serialise through one function, which
+for a scoped token redacts every string in the answer. (An independent review
+found `/result` scrubbing while `/workspace` served the same run's log to the
+same token verbatim, a printed master credential included.) `/api/artifacts`
+answers images and recordings only — pixels are not redacted, which is one
+more reason `runs:content` is the grant to think about before issuing. A
+person's answers are not changed by any of this.
+
 **The redaction on content is best-effort.** Every string passes through
 Ship's existing redaction (`src/redact.ts`): the secret shapes it recognises
 (provider tokens, credential-bearing URLs, `Authorization` headers,
 `KEY=value` assignments, private key blocks) and the web process's own secret
-values. It **may still include secrets that a tool printed** in a shape none
-of those rules know — a connection string a test harness echoed, a token in
-an unusual format, anything an agent wrote to a file and then displayed. A
-run's log is an authenticated surface for a reason. Grant `runs:content` only
-where that is understood, and prefer the narrower `runs:status`.
+values, the master `SHIP_WEB_TOKEN` among them. It **may still include secrets
+that a tool printed** in a shape none of those rules know — a connection
+string a test harness echoed, a token in an unusual format, anything an agent
+wrote to a file and then displayed. A run's log is an authenticated surface
+for a reason. Grant `runs:content` only where that is understood, and prefer
+the narrower `runs:status`.
 
 ## Repository matching
 
@@ -146,15 +175,35 @@ records, reviewer rules); a token scoped to one forge is not available.
 
 ## The read audit
 
-Every run a token reads is recorded before it is served: the token's id, the
-run's id, the view (`status` or `content`) and the time, in
-`ship_read_audit` (`read-audit.jsonl` on the file store). Settings shows the
-count beside each token. A read whose record cannot be written is refused
+Every run whose content a token is served is recorded before it is served:
+the token's id, the run's id, the view (`status` or `content`) and the time,
+in `ship_read_audit` (`read-audit.jsonl` on the file store). Settings shows
+the count beside each token. A read whose record cannot be written is refused
 (`503`) rather than served unaudited. Refused reads record nothing, and a
 person's reads record nothing — the session is the record.
 
-Each listed run is a read, so a list of twenty writes twenty rows. The audit
-has **no retention rule yet**: it grows with reads, and nothing prunes it.
+"One read" can be several runs. A list serves the status of each run it
+returns, so a list of twenty writes twenty rows. A content read serves the
+run's thread too — `/result` and `/workspace` carry the earlier runs' task and
+conversation, and `/thread` carries every member's summary, steering notes and
+questions — so each of those runs gets its own row, under the same view. (An
+independent review found a child's result serving its parent's content with a
+row for the child only.) A route that serves the requested run alone, `/live`
+and `/findings`, records that run alone.
+
+The audit has **no retention rule yet**: it grows with reads, and nothing
+prunes it.
+
+## A token's read causes no write
+
+Opening a run page as a person has always caused two writes: a forge refresh
+the worker then performs, and a live-view heartbeat that keeps the worker
+computing diffs inside the sandbox while someone is watching. A read-only
+credential cannot do either. For a scoped token neither happens: its reads
+answer with what the worker last recorded for the people who are watching,
+and the runtime configuration is exactly what it was before the read. The
+only traces a token's read leaves are its audit rows and the token's own
+last-used time.
 
 ## Storage and upgrades
 
@@ -167,6 +216,16 @@ the old rows are kept aside (`ship_api_tokens_011`): a token stops
 authenticating rather than authenticating with fields read back as NULL, and
 an admin re-mints what they need.
 
+The file store is for one web process: its read-modify-write is serialised by
+a lock inside the process, so two web processes on one state directory can
+lose each other's change. A deployment with more than one web process runs on
+the Nucleus or PostgreSQL store, where each write is one statement.
+
+A token row is this store's own, but it is not trusted on read: an optional
+instant that is NULL or absent — a row anything else wrote — reads as "not
+set", and revoking works on it. A revocation counts as done only when the
+write landed; an id no token has answers not-found.
+
 ## Verifying a deployment
 
 ```sh
@@ -175,19 +234,33 @@ node scripts/smoke-scoped-tokens.mjs
 ```
 
 This starts the built server on an isolated state directory, seeds runs in
-two repositories, mints two tokens over the real HTTP surface and checks the
+two repositories — a child and its parent, an active run, a run with secrets
+in its log — mints three tokens over the real HTTP surface and checks the
 claims above as a caller meets them: the status/content split, the `404`
-parity for a run outside the allowlist and its child, the `403`s, revocation
-on the next request, exactly one audit row per answered read, and that no
-plaintext reaches the store or the server log. The handler-level tests in
-`web/src/lib/run-access.test.ts`, `run-read.test.ts`, `tokens.test.ts` and
-`scoped-token.test.ts` cover what it cannot — artifacts, the Settings form
-posts, the middleware and every handler called on their own.
+parity for a run outside the allowlist and its child, the `403`s, redaction
+on every content route, no write after scoped reads, an audit row for a
+served ancestor, no free text in the status view, revocation on the next
+request, and that no plaintext reaches the store or the server log. The
+handler-level tests in `web/src/lib/run-access.test.ts`, `run-read.test.ts`,
+`live-view.test.ts`, `tokens.test.ts` and `scoped-token.test.ts` cover what it
+cannot — the Settings form posts, the middleware and every handler called on
+their own.
 
-What that script does not prove: the Nucleus and PostgreSQL token stores are
-tested against a stand-in with the engine's verified column semantics, not
-against a live engine, and the preview server is the built bundle rather than
-the published image.
+For the stores against a real engine there is a second check, which needs an
+isolated PostgreSQL or Nucleus and is run by hand:
+
+```sh
+SHIP_ISOLATED_CHECK=1 NUCLEUS_URL=postgres://ship@127.0.0.1:5432/postgres \
+  node scripts/check-scoped-tokens-pg.mjs            # add "rebuild" on a throwaway engine to prove migrations 011 and 012
+```
+
+It runs the boot migration, the token store end to end (including a row whose
+`revoked_at` is NULL, which the stand-in could not reproduce), concurrent
+revoke and verify, and the read audit.
+
+What those do not prove: the preview server is the built bundle rather than
+the published image, and the engine check has not been run against the
+production store.
 
 ## Not in this release
 

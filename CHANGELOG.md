@@ -18,34 +18,47 @@ All notable changes to Teploy Ship are recorded here.
   PostgreSQL stores (migrations 011 and 012).
 - **JSON run endpoints, in two views.** `GET /api/runs` (recent runs; `limit`,
   `offset`, `repo`, `state`), `GET /api/runs/<id>` and `GET /api/runs/<id>/result`.
-  The status view is what a run is — id, repository, state, timestamps, branch
-  and pull request, cost and usage, error class — and nothing a run said; the
-  content view is what it said (task, plan, conversation, diffs, summary,
-  findings, verification with output, timeline, steps, ancestors). A
-  `runs:status` token never receives a content field; `runs:content` reads
-  the content with Ship's existing redaction applied once at the boundary.
-  That redaction is best-effort: content **may include secrets that a tool
-  printed**.
+  The status view is what a run is — id, repository, state, timestamps, its
+  own work branch and pull request, cost and usage, error class — and
+  nothing a run said; no free text either, as each value is carried only if
+  it is a known state, an identifier, a commit or an instant and omitted
+  otherwise. The content view is what it said (task, plan, conversation,
+  diffs, summary, findings, verification with output, timeline, steps,
+  ancestors). A `runs:status` token never receives a content field;
+  `runs:content` reads the content — here and on the older content routes,
+  `/workspace`, `/thread`, `/findings` and `/live` — with Ship's existing
+  redaction applied to every string, the web process's own secrets
+  included. That redaction is best-effort: content **may include secrets
+  that a tool printed**. The list answers `runs`, `total`, `offset` and
+  `limit`, and counts nothing but the caller's own runs.
 - **`mayViewRun` now decides per run, on every run read.** It used to return
   true for any viewer and only the artifact route called it. A signed-in
   person keeps today's behaviour (every run); a scoped token views a run only
   when its repository is in the allowlist. Applied to the run page and its
   payload, the runs list, findings, live view, thread, workspace and
   artifacts; a run outside the allowlist is the same `404` an unknown run
-  gets, and a parent link to one is left out rather than named.
-- **A read audit.** Every run a scoped token reads is recorded — token id,
-  run id, view, time — before it is served, and a read that cannot be
-  recorded is refused rather than served unaudited. It has no retention rule
-  yet (see `AUDIT_OPEN.md`).
+  gets, and a parent link to one is left out rather than named. A scoped
+  token's read causes no write: neither the forge refresh a person's page
+  load queues nor the live-view heartbeat that keeps the worker computing
+  diffs.
+- **A read audit.** Every run a scoped token is served — the run asked for,
+  each run a list returns, each ancestor or thread member whose content comes
+  with it — is recorded with the token id, run id, view and time before it is
+  served, and a read that cannot be recorded is refused rather than served
+  unaudited. It has no retention rule yet (see `AUDIT_OPEN.md`).
 - `scripts/smoke-scoped-tokens.mjs`: drives the built server on an isolated
   state directory over the whole of the above through real HTTP.
+  `scripts/check-scoped-tokens-pg.mjs`: the same stores against a real
+  PostgreSQL or Nucleus engine, run by hand.
 
 ### Docs
 - `docs/API_TOKENS.md` covers scoped API tokens: minting, the three JSON run
-  endpoints and their two views, the best-effort redaction on content
-  ("may include secrets that tools printed"), repository matching, the read
-  audit and what is deliberately not in this release. README, DEPLOY §1b,
-  HTTP_CLIENT and scan.md point to it.
+  endpoints and their two views, the best-effort redaction on every content
+  route ("may include secrets that tools printed"), what the status view
+  will and will not carry, that a token's read causes no write, repository
+  matching, the read audit, the single-process file store and what is
+  deliberately not in this release. README, DEPLOY §1b, HTTP_CLIENT and
+  scan.md point to it.
 
 ## [0.5.1] - 2026-11-30
 
