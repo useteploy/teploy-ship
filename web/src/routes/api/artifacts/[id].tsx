@@ -2,6 +2,7 @@
 import { shipRuntime } from "../../../lib/store.server.js";
 import { currentUser, type Principal } from "../../../lib/session.server.js";
 import { mayViewArtifact } from "../../../lib/run-access.server.js";
+import { recordRead } from "../../../lib/run-read.server.js";
 import { requireRouteRole } from "../../../lib/route-access.server.js";
 export const config = { mode: "app" };
 export async function loader({
@@ -17,9 +18,22 @@ export async function loader({
   await requireRouteRole(request, "/api/artifacts/:id", "loader");
   const user = await currentUser(request);
   if (!user) throw new Response("Unauthorized", { status: 401 });
-  const artifact = await (await shipRuntime()).artifacts?.get(params.id);
+  const runtime = await shipRuntime();
+  const artifact = await runtime.artifacts?.get(params.id);
+  // The run-access rule (run-access.server.ts): a bound artifact follows its
+  // run. For a scoped API token the run's repository is looked up here; any
+  // run outside the allowlist is the same 404 an unknown artifact gets.
   if (!artifact || !(await mayViewArtifact(user, artifact, mayView)))
     throw new Response("Artifact not found", { status: 404 });
+  // An answered read by a scoped token is recorded before the bytes are
+  // served; a store that cannot record it refuses the read.
+  if (artifact.runId !== undefined && user.token !== undefined) {
+    try {
+      await recordRead(runtime, user, { runId: artifact.runId, view: "content", at: new Date().toISOString() });
+    } catch {
+      throw new Response("The read could not be recorded, so it was not served — try again", { status: 503 });
+    }
+  }
   const bytes = Buffer.from(artifact.data, "base64");
   const headers: Record<string, string> = {
     "content-type": artifact.mime,

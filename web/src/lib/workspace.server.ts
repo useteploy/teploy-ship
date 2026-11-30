@@ -6,7 +6,7 @@ import {
   refreshForgeIfStale,
 } from "../../../dist/workspace-requests.js";
 import type { ShipRuntime } from "teploy-ship/runtime";
-import { canonicalRepositoryURL } from "../../../dist/repository-reference.js";
+import { canonicalRepositoryURL, repoSlug } from "../../../dist/repository-reference.js";
 export { requestWorkspace, workspaceReply, workspaceInspection, refreshForgeIfStale };
 export async function freshForge(
   runtime: ShipRuntime,
@@ -55,27 +55,50 @@ export interface ThreadHistory {
   olderOmittedCapped?: boolean;
   /** The walk stopped at this ancestor: it belongs to a different repository/project. */
   crossProjectCutAt?: string;
+  /**
+   * The walk stopped at an ancestor the caller may not view (a scoped API
+   * token reading past its allowlist). Unlike crossProjectCutAt this names
+   * no run: the id belongs to a run the caller may not read.
+   */
+  ancestorsHidden?: true;
+}
+
+export interface ThreadHistoryOptions {
+  /**
+   * May the caller view this ancestor, which the walk has just read (so its
+   * repository is known)? For a scoped API token — see run-access.server.ts.
+   * Absent for a person: every signed-in viewer may view every run, so the
+   * walk is unchanged and costs no extra check.
+   */
+  mayView?: (runId: string, repo: string | undefined) => Promise<boolean>;
 }
 
 export async function threadHistory(
   runtime: ShipRuntime,
   runId: string,
+  options: ThreadHistoryOptions = {},
 ): Promise<ThreadHistory> {
   const seen = new Set<string>();
   const history: ThreadHistory["history"] = [];
   let next: string | undefined = runId;
   let rootRepo: string | undefined;
   let crossProjectCutAt: string | undefined;
+  let ancestorsHidden = false;
   let olderOmitted = 0;
   let olderOmittedCapped = false;
-  while (next && !seen.has(next) && crossProjectCutAt === undefined && !olderOmittedCapped) {
+  while (next && !seen.has(next) && crossProjectCutAt === undefined && !ancestorsHidden && !olderOmittedCapped) {
     seen.add(next);
     const events = await runtime.store.load(next);
     const input = (events.find((e) => e.type === "run-started")?.data as any)
       ?.input;
     const repo = typeof input?.repo === "string" ? input.repo : undefined;
     if (history.length === 0) rootRepo = repo;
-    else if (!sameRepository(rootRepo, repo)) {
+    else if (options.mayView !== undefined && !(await options.mayView(next, repoSlug(repo ?? "") ?? undefined))) {
+      // Asked before the cross-project cut, so an ancestor that is both
+      // foreign and unreadable is reported as unreadable — without its id.
+      ancestorsHidden = true;
+      break;
+    } else if (!sameRepository(rootRepo, repo)) {
       crossProjectCutAt = next;
       break;
     }
@@ -103,5 +126,6 @@ export async function threadHistory(
     olderOmitted,
     ...(olderOmittedCapped ? { olderOmittedCapped: true } : {}),
     ...(crossProjectCutAt !== undefined ? { crossProjectCutAt } : {}),
+    ...(ancestorsHidden ? { ancestorsHidden: true as const } : {}),
   };
 }
