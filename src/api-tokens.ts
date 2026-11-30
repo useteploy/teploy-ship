@@ -205,7 +205,7 @@ export function buildApiToken(input: NewApiToken, now: Date = new Date()): { pla
 }
 
 /** May a token holding these capabilities read at this capability? */
-export function tokenMay(token: Pick<ApiToken, "capabilities">, capability: TokenCapability): boolean {
+export function tokenMay(token: { readonly capabilities: readonly TokenCapability[] }, capability: TokenCapability): boolean {
   const held = new Set(token.capabilities);
   if (capability === "runs:status") return held.has("runs:status") || held.has("runs:content");
   return held.has("runs:content");
@@ -216,7 +216,7 @@ export function tokenMay(token: Pick<ApiToken, "capabilities">, capability: Toke
  * match on the slug, and nothing else: an owner is not a repository, a sibling
  * is another repository, and a run with no repository is in nobody's allowlist.
  */
-export function tokenAllowsRepo(token: Pick<ApiToken, "repos">, repo: string | undefined): boolean {
+export function tokenAllowsRepo(token: { readonly repos: readonly string[] }, repo: string | undefined): boolean {
   if (repo === undefined || repo === "") return false;
   return token.repos.includes(repo.trim().toLowerCase());
 }

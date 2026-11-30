@@ -100,14 +100,15 @@ test("an expiry is optional, but one that is given has to be a future instant", 
 });
 
 test("the grant answers exactly two questions, both closed by default", () => {
-  const status = { capabilities: ["runs:status"] as TokenCapability[] };
-  const content = { capabilities: ["runs:status", "runs:content"] as TokenCapability[] };
+  const status = { capabilities: ["runs:status"] as const };
+  const content = { capabilities: ["runs:status", "runs:content"] as const };
   assert.equal(tokenMay(status, "runs:status"), true);
   assert.equal(tokenMay(status, "runs:content"), false, "a status-only token never reads content");
   assert.equal(tokenMay(content, "runs:status"), true);
   assert.equal(tokenMay(content, "runs:content"), true);
-  assert.equal(tokenMay({ capabilities: [] as TokenCapability[] }, "runs:status"), false);
-  assert.equal(tokenMay({ capabilities: ["runs:other" as never] }, "runs:status"), false);
+  assert.equal(tokenMay({ capabilities: [] }, "runs:status"), false);
+  // A record holding a capability this build does not know (read back from an older or newer store) grants nothing.
+  assert.equal(tokenMay({ capabilities: ["runs:other"] } as unknown as { capabilities: TokenCapability[] }, "runs:status"), false);
 
   const grant = { repos: ["acme/api"] };
   assert.equal(tokenAllowsRepo(grant, "acme/api"), true);

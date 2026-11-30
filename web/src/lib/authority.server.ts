@@ -10,9 +10,14 @@ import { shipRuntime } from "./store.server.js";
  * the next request. FAILS CLOSED: an unreadable store denies — approving is
  * remote code execution plus spend, and "the database was slow" must never
  * widen who may do that.
+ *
+ * A scoped API token is refused before the store is read, whatever the
+ * policies say. No mutation route is reachable with one (route-access.server.ts
+ * confines it to reads), so this is the belt to that brace: a grant that
+ * names the token's identity, or the viewer role, changes nothing for it.
  */
 export async function may(action: AuthorityAction, principal: Principal | null): Promise<boolean> {
-  if (principal === null) return false;
+  if (principal === null || principal.token !== undefined) return false;
   try {
     const governance = await (await shipRuntime()).governance.get();
     return mayDo(governance, action, principal);

@@ -1,5 +1,5 @@
-import { roleAllows } from "teploy-ship/runtime";
-import type { Role } from "teploy-ship/runtime";
+import { roleAllows, tokenMay } from "teploy-ship/runtime";
+import type { Role, TokenCapability, TokenGrant } from "teploy-ship/runtime";
 
 import { currentUser } from "./session.server.js";
 import type { Principal } from "./session.server.js";
@@ -19,6 +19,13 @@ import type { Principal } from "./session.server.js";
  * path (`/%73ettings`) against a list of admin prefixes while the framework's
  * router decoded it and dispatched to `/settings`, whose action had no check
  * of its own. An editor became an admin with one percent-encoded letter.
+ *
+ * A third rule lives in the same two layers (lane 1.3a): a scoped API token
+ * (`Principal.token`) is confined to the handlers in SCOPED_TOKEN_ACCESS
+ * below. The role floor still applies to it first — it is a viewer — and the
+ * confinement is what turns "viewer" from "reads the whole dashboard" into
+ * "reads the runs its allowlist names". Whether a given RUN is in that
+ * allowlist is run-access.server.ts's question, answered per run.
  */
 
 /**
@@ -151,25 +158,115 @@ export function routeNeed(route: RoutePattern, handler: RouteHandler): RouteNeed
   return need;
 }
 
-function refusal(route: RoutePattern, status: 401 | 403, need: Role): Response {
-  if (route.startsWith("/api/")) {
-    const body = status === 401 ? { title: "Unauthorized", status } : { title: "Forbidden", status, detail: `requires the ${need} role` };
-    return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/problem+json" } });
+/**
+ * Where a scoped API token (Principal.token, session.server.ts) may go: these
+ * handlers, at this capability, and nothing else. Everything else — Settings,
+ * every page, every write, the global change feed — answers 403 to a token,
+ * from the middleware AND from the handler's own `requireRouteRole`.
+ *
+ * Loaders only, because a token reads: no action is listed here, so no action
+ * is reachable. Every value is `runs:content` today because each of these
+ * routes returns run content (task text, conversation, diffs, output,
+ * recordings); a status-only token reaches none of them and reads
+ * `/api/runs…` instead (run-read.server.ts). HTML pages are absent on
+ * purpose: they embed the full run payload, and a program wants JSON.
+ *
+ * A route added here must also be `loader: "viewer"` in ROUTE_ACCESS — the
+ * role floor still applies first — and must gate each run with `mayViewRun`
+ * (run-access.server.ts): reaching the route is not reaching every run.
+ */
+export const SCOPED_TOKEN_ACCESS = {
+  "/api/runs/:id/live": "runs:content",
+  "/api/runs/:id/thread": "runs:content",
+  "/api/runs/:id/workspace": "runs:content",
+  "/api/runs/:id/findings": "runs:content",
+  "/api/artifacts/:id": "runs:content",
+} as const satisfies Partial<Record<RoutePattern, TokenCapability>>;
+
+type ScopedRoutes = Partial<Record<RoutePattern, TokenCapability>>;
+const SCOPED_ROUTES: ScopedRoutes = SCOPED_TOKEN_ACCESS;
+
+/** May a token reach this handler at all? (The route's role floor is checked separately, first.) */
+export function scopedTokenMayReach(route: RoutePattern, handler: RouteHandler, token: Pick<TokenGrant, "capabilities">): boolean {
+  if (handler !== "loader") return false;
+  const needed = SCOPED_ROUTES[route];
+  return needed !== undefined && tokenMay(token, needed);
+}
+
+/** Every table pattern, the way the router ranks them: static before parameterised. */
+const PATTERNS_BY_SPECIFICITY: RoutePattern[] = [...(Object.keys(ROUTE_ACCESS) as RoutePattern[])].sort(
+  (a, b) => (a.match(/:/g)?.length ?? 0) - (b.match(/:/g)?.length ?? 0),
+);
+
+/**
+ * The table's route a GATED path (`gatePath`) dispatches to, or null.
+ *
+ * The middleware knows a path, not a route, so this is how it finds the row
+ * to decide against. It matches whole segments and is case-sensitive, as the
+ * router is; the route-access tests pin it against the framework's own
+ * `bindPathParams` over every spelling of every route. A disagreement here
+ * could only over-refuse, never admit: the handler re-checks by its own route
+ * name, which does not pass through this function.
+ */
+export function routePatternFor(path: string): RoutePattern | null {
+  const segments = path === "/" ? [] : path.slice(1).split("/");
+  for (const pattern of PATTERNS_BY_SPECIFICITY) {
+    const parts = pattern === "/" ? [] : pattern.slice(1).split("/");
+    if (parts.length !== segments.length) continue;
+    if (parts.every((part, i) => part.startsWith(":") || part === segments[i])) return pattern;
   }
-  return new Response(status === 401 ? "Unauthorized — sign in first." : `Forbidden — this action requires the ${need} role.`, {
+  return null;
+}
+
+/**
+ * The middleware's form of the gate: may a token make THIS request? A read
+ * (GET/HEAD, which reaches a loader) on a route it holds the capability for.
+ */
+export function scopedTokenPathAllowed(method: string, path: string, token: Pick<TokenGrant, "capabilities">): boolean {
+  if (method !== "GET" && method !== "HEAD") return false;
+  const route = routePatternFor(path);
+  return route !== null && scopedTokenMayReach(route, "loader", token);
+}
+
+/** What a token's caller reads when it is refused: the thing that would have been needed. */
+function scopedRefusalDetail(route: RoutePattern | null, handler: RouteHandler, token: Pick<TokenGrant, "capabilities">): string {
+  if (handler === "action") return "a scoped token reads; it cannot submit anything here";
+  const needed = route === null ? undefined : SCOPED_ROUTES[route];
+  if (needed !== undefined) return `this route needs the ${needed} capability, which this scoped token does not hold`;
+  return "a scoped token reads runs only (the /api/runs and /api/artifacts routes)";
+}
+
+function problem(status: 401 | 403, detail?: string): Response {
+  const body = detail === undefined ? { title: "Unauthorized", status } : { title: "Forbidden", status, detail };
+  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/problem+json" } });
+}
+
+function refusal(route: RoutePattern, status: 401 | 403, need: Role, detail?: string): Response {
+  const sentence = detail ?? `this action requires the ${need} role`;
+  if (route.startsWith("/api/")) return status === 401 ? problem(401) : problem(status, sentence);
+  return new Response(status === 401 ? "Unauthorized — sign in first." : `Forbidden — ${sentence}.`, {
     status,
     headers: { "content-type": "text/plain; charset=utf-8" },
   });
 }
 
+/** The 403 the middleware answers a token on a request its grant does not cover. `path` is a gated path. */
+export function scopedTokenRefusal(path: string, method: string, token: Pick<TokenGrant, "capabilities">): Response {
+  const handler: RouteHandler = method === "GET" || method === "HEAD" ? "loader" : "action";
+  const detail = scopedRefusalDetail(routePatternFor(path), handler, token);
+  return path.startsWith("/api/") ? problem(403, detail) : new Response(`Forbidden — ${detail}.`, { status: 403, headers: { "content-type": "text/plain; charset=utf-8" } });
+}
+
 /**
  * The role check every non-public loader and action runs first. Returns the
- * principal; THROWS a 401 (no session) or 403 (role below the table's floor)
- * `Response`, which the framework serves as the handler's answer.
+ * principal; THROWS a 401 (no session), a 403 (role below the table's floor),
+ * or — for a scoped API token — a 403 on any handler outside
+ * SCOPED_TOKEN_ACCESS, which the framework serves as the handler's answer.
  *
  * The layout middleware normally refuses the same request earlier. This is the
  * second lock: it reads the role for the handler that is actually about to
- * run, so no disagreement about the request path can skip it.
+ * run, so no disagreement about the request path can skip it — and for a
+ * token it decides on the route's own name, not on a path matched again.
  */
 export async function requireRouteRole(request: Request, route: RoutePattern, handler: RouteHandler): Promise<Principal> {
   const need = routeNeed(route, handler);
@@ -177,5 +274,8 @@ export async function requireRouteRole(request: Request, route: RoutePattern, ha
   const principal = await currentUser(request);
   if (principal === null) throw refusal(route, 401, need);
   if (!roleAllows(principal.role, need)) throw refusal(route, 403, need);
+  if (principal.token !== undefined && !scopedTokenMayReach(route, handler, principal.token)) {
+    throw refusal(route, 403, need, scopedRefusalDetail(route, handler, principal.token));
+  }
   return principal;
 }

@@ -4,7 +4,7 @@ import faviconUrl from "../favicon.svg?url";
 import type { MiddlewareFn } from "@neutron-build/core";
 
 import { currentUser, requiredRole, roleAllows, sameOrigin, isMutating, renewedSessionCookie, SESSION_COOKIE } from "../lib/session.server.js";
-import { gatePath } from "../lib/route-access.server.js";
+import { gatePath, scopedTokenPathAllowed, scopedTokenRefusal } from "../lib/route-access.server.js";
 import { withSecurityHeaders } from "../lib/response-security.server.js";
 import { teployNav } from "../lib/nav.server.js";
 import type { NavData } from "../lib/nav.server.js";
@@ -167,6 +167,13 @@ const authorizeRequest: MiddlewareFn = async (request, _context, next) => {
       status: 403,
       headers: { "content-type": "text/plain; charset=utf-8" },
     });
+  }
+  // A scoped API token reads runs only (lane 1.3a). Its role is viewer, so
+  // the check above passed; this confines it to the read routes its grant
+  // names, on the SAME gated path. Every handler re-checks by route name in
+  // requireRouteRole, so a slip here can only over-refuse — never admit.
+  if (principal.token !== undefined && !scopedTokenPathAllowed(request.method, path, principal.token)) {
+    return scopedTokenRefusal(path, request.method, principal.token);
   }
   return withSessionRenewal(request, await next());
 };
