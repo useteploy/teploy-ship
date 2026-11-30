@@ -560,14 +560,21 @@ export interface LiveViewState {
  * environment (the web container holds secrets the worker does not, and the
  * reverse), and the heartbeat is refreshed for an active run so the worker
  * keeps its diff current while somebody is looking.
+ *
+ * `watch: false` is for an observer that must cause no write — a scoped API
+ * token reading `/live` (lane 1.3a). The heartbeat is not bookkeeping: while
+ * it is fresh the worker keeps computing a diff inside the sandbox for that
+ * run, so such a read neither writes it nor reads it, and is answered with
+ * whatever the worker last recorded for the people who are watching.
  */
 export async function readLiveView(
   config: Pick<RuntimeConfigStore, "get" | "set">,
   runId: string,
-  options: { active: boolean; by: string; now?: () => number },
+  options: { active: boolean; by: string; now?: () => number; watch?: boolean },
 ): Promise<LiveViewState> {
   if (!RUN_ID.test(runId)) throw new Error("Run not found");
   const now = options.now ?? Date.now;
+  const watching = options.active && options.watch !== false;
   const parse = <T>(raw: string | undefined): T | null => {
     if (!raw) return null;
     try {
@@ -579,9 +586,9 @@ export async function readLiveView(
   const [outputRaw, diffRaw, watchRaw] = await Promise.all([
     config.get(liveOutputKey(runId)),
     config.get(liveDiffKey(runId)),
-    options.active ? config.get(liveWatchKey(runId)) : Promise.resolve(undefined),
+    watching ? config.get(liveWatchKey(runId)) : Promise.resolve(undefined),
   ]);
-  if (options.active) {
+  if (watching) {
     const watch = parse<LiveWatch>(watchRaw);
     if (watch === null || !(now() - Date.parse(watch.at) < LIVE_WATCH_REFRESH_MS)) {
       const next: LiveWatch = { at: new Date(now()).toISOString(), by: options.by };
