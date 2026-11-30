@@ -32,12 +32,14 @@ if (!existsSync(join(WEB, "dist", "server", "start", "entry.js"))) {
 const state = mkdtempSync(join(tmpdir(), "ship-scoped-token-smoke-"));
 const AT = "2026-11-30T12:00:00.000Z";
 
-/** Two runs in two repositories, in the shapes the worker records: RunMeta.repo is the owner/name slug; the run's input carries the reference. */
-function seedRun(runId, reference, marker, updatedAt) {
+/** Runs in two repositories, in the shapes the worker records: RunMeta.repo is the owner/name slug; the run's input carries the reference. */
+function seedRun(runId, reference, marker, updatedAt, parentRunId) {
   mkdirSync(join(state, "runs"), { recursive: true });
   const slug = reference.replace(/\.git$/, "").split("/").slice(-2).join("/").toLowerCase();
+  const input = { task: `${marker} TASK sk-abcdefghijklmnopqrstuvwx`, userMessage: `${marker} TASK`, mode: "scan", repo: reference };
+  if (parentRunId !== undefined) input.parentRunId = parentRunId;
   const events = [
-    { v: 1, seq: 0, type: "run-started", at: AT, data: { workflow: "ship", input: { task: `${marker} TASK sk-abcdefghijklmnopqrstuvwx`, userMessage: `${marker} TASK`, mode: "scan", repo: reference } } },
+    { v: 1, seq: 0, type: "run-started", at: AT, data: { workflow: "ship", input } },
     { v: 1, seq: 1, type: "step-completed", name: "turn-0-think", at: AT, data: { result: { text: `${marker} THINKING` } } },
     { v: 1, seq: 2, type: "run-completed", at: AT, data: { output: { summary: `${marker} SUMMARY`, status: "finished", usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } } } },
   ];
@@ -46,6 +48,7 @@ function seedRun(runId, reference, marker, updatedAt) {
 }
 seedRun("smoke-a", "https://github.com/acme/api.git", "AAA", AT);
 seedRun("smoke-b", "https://github.com/other/api.git", "BBB", "2026-11-30T12:00:01.000Z");
+seedRun("smoke-b-child", "https://github.com/other/api.git", "B2B2", "2026-11-30T12:00:02.000Z", "smoke-b");
 
 let failures = 0;
 function check(label, ok, detail = "") {
@@ -86,7 +89,7 @@ try {
 
   check("an anonymous /api/runs is 401", (await call("GET", "/api/runs")).status === 401);
   const masterList = await call("GET", "/api/runs", { bearer: MASTER });
-  check("the master token lists both repositories' runs", masterList.status === 200 && masterList.json?.runs?.length === 2, masterList.text.slice(0, 200));
+  check("the master token lists every run in both repositories", masterList.status === 200 && masterList.json?.runs?.length === 3, masterList.text.slice(0, 200));
 
   const mintStatus = await call("POST", "/api/tokens", { bearer: MASTER, body: { name: "smoke-status", capabilities: ["runs:status"], repos: ["acme/api"] } });
   check("minting is 201 with a tps_ plaintext, marked no-store, with no hash", mintStatus.status === 201 && /^tps_/.test(mintStatus.json?.plaintext ?? "") && /no-store/.test(mintStatus.headers.get("cache-control") ?? "") && !/tokenHash/.test(mintStatus.text), mintStatus.text.slice(0, 200));
@@ -110,7 +113,19 @@ try {
   const result = await call("GET", "/api/runs/smoke-a/result", { bearer: contentToken });
   check("a content token reads the result: task, conversation, summary", result.status === 200 && result.json?.content?.task === "AAA TASK" && /AAA THINKING/.test(result.text) && result.json?.content?.summary === "AAA SUMMARY", result.text.slice(0, 300));
   check("and its content is redacted", !result.text.includes("sk-abcdefghijklmnopqrstuvwx") && /sk-\[redacted\]/.test(result.text), result.text.slice(0, 300));
-  check("a content token's run outside the allowlist is 404", (await call("GET", "/api/runs/smoke-b/result", { bearer: contentToken })).status === 404);
+  // The acceptance line: a repo-A token gets the unknown run's 404 for any
+  // repo-B run, its child (its ancestor chain is all repo B), its thread,
+  // its findings and its live stream. Artifacts need a worker to create and
+  // are pinned by the handler-level tests (web/src/lib/run-access.test.ts).
+  let parity = true;
+  for (const runId of ["smoke-b", "smoke-b-child"]) {
+    for (const suffix of ["", "/result", "/thread", "/findings", "/live"]) {
+      const refused = await call("GET", `/api/runs/${runId}${suffix}`, { bearer: contentToken });
+      const unknown = await call("GET", `/api/runs/run-nope${suffix}`, { bearer: contentToken });
+      if (refused.status !== 404 || refused.text.split(runId).join("x") !== unknown.text.split("run-nope").join("x")) parity = false;
+    }
+  }
+  check("a repo-A token gets the unknown run's 404 for the repo-B run and its child: status, result, thread, findings and live stream", parity);
   check("a content token reaches the older content routes", (await call("GET", "/api/runs/smoke-a/findings", { bearer: contentToken })).status === 200 && (await call("GET", "/api/runs/smoke-a/thread", { bearer: contentToken })).status === 200);
 
   for (const [method, path, label] of [["GET", "/settings", "the Settings page"], ["POST", "/settings", "the Settings action"], ["GET", "/api/tokens", "listing tokens"], ["POST", "/api/tokens", "minting a token"], ["POST", "/api/runs/smoke-a/decide", "a run write route"], ["GET", "/runs", "the HTML run list"], ["GET", "/runs/smoke-a", "the HTML run page"], ["GET", "/events", "the SSE feed"], ["GET", "/projects", "another page"]]) {

@@ -87,6 +87,12 @@ posted back to a channel.
 shows task submission, progress, decisions, cancellation and follow-ups without
 Akiroo or direct store access.
 
+**Reading runs from a script or an agent?** [docs/API_TOKENS.md](docs/API_TOKENS.md)
+— mint a named, revocable token that reads runs of named repositories and
+nothing else (`GET /api/runs`, `/api/runs/<id>`, `/api/runs/<id>/result`),
+instead of handing out the admin `SHIP_WEB_TOKEN`. Every read it makes is
+recorded.
+
 **First time? [docs/QUICKSTART.md](docs/QUICKSTART.md)** — nothing to a pull
 request that carries its test result, skipping everything
 you do not need to see the loop work.

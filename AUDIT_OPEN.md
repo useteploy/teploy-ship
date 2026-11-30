@@ -1,5 +1,78 @@
 # Open audit items
 
+## 2026-11-30 — Scoped API tokens (lane 1.3a): what is proven, and the six things left open
+
+Ship's only machine credential was `SHIP_WEB_TOKEN`, an admin: every script
+shared it and each could approve a run. Built on branch `feat/scoped-tokens`
+(`src/api-tokens.ts`, `src/read-audit.ts`, `web/src/lib/run-access.server.ts`,
+`run-read.server.ts`, `tokens.server.ts`, `route-access.server.ts`;
+`docs/API_TOKENS.md`): named tokens stored hashed, with a capability set
+(`runs:status` / `runs:content`), a required exact `owner/repo` allowlist, an
+optional expiry and revocation; a real `mayViewRun` on every run read; a
+status/content split with three JSON endpoints; a read audit; an admin-only
+Settings page and `/api/tokens`. `SHIP_WEB_TOKEN` is unchanged.
+
+**Verified:** `pnpm run lint`, `pnpm test` (root), `cd web && pnpm test` and
+`cd web && pnpm run build`, plus `scripts/smoke-scoped-tokens.mjs` against
+the BUILT server (`pnpm run preview`, isolated state dir, file store), 35
+checks over real HTTP: a repo-A token gets the unknown run's `404` for the
+repo-B run and its child — status, result, thread, findings and live
+stream (the artifact route is pinned by the handler-level tests in
+`web/src/lib/run-access.test.ts`; a live smoke cannot create an artifact
+without a worker); a status-only token
+receives no content field (asserted on the serialized payload); revoked
+means `401` on the next request; the master token lists both repositories
+and opens Settings; a scoped token gets `403` on Settings, `/api/tokens`, a
+write route, the HTML pages and `/events`; exactly one audit row per
+answered read; a hash and neither plaintext at rest; no plaintext and no
+run text in the server log.
+
+**Open, with reasons:**
+
+- **The Nucleus and PostgreSQL token and audit stores have not run against a
+  live engine.** They are tested (`src/api-tokens.test.ts`,
+  `src/read-audit.test.ts`) through the real `NucleusPgwire` over a stand-in
+  with the engine's verified column semantics, as `connect-requests.ts` is.
+  Migrations 011 and 012 are ledger-only on a fresh or current store and
+  have not been run against the production store. Owed: the first deploy to
+  the PostgreSQL store — confirm both migrations enter the ledger, mint and
+  revoke a token, and read one audit row back.
+- **The read audit has no retention rule.** Every backend appends and nothing
+  prunes (`ship_read_audit`, `read-audit.jsonl`); a list of twenty writes
+  twenty rows, so a polling client grows it steadily. Same family as the
+  takeover screenshots below. Needs a retention window and a prune, decided
+  with the question of how long an operator wants "which token read which
+  run" answerable.
+- **Content redaction is best-effort — the owner's accepted residual.** The
+  content view passes every string through `redact.ts` once; it rewrites the
+  shapes it knows and the web process's own secret values, and can still
+  carry a secret a tool printed (`docs/API_TOKENS.md` says so, in those
+  words). One cosmetic wart met on the way, which predates this lane and is
+  not fixed here: the pattern pass re-redacts the first word of the label
+  the exact-value pass writes, so `TOKEN=<an env secret>` comes out as
+  `TOKEN=[redacted] SHIP_LIVE_WEB_TOKEN]`. The value is gone either way.
+- **The repository slug carries no forge.** `owner/repo` is how Ship
+  identifies a repository everywhere, so a token for `acme/api` reads runs
+  on both the GitHub and the Forgejo repository of that name. A token bound
+  to one forge would need project identity in the grant.
+- **`/api/runs` scans the 500 most recent runs, from metadata.** `listMeta`
+  has no repository filter, so a token whose repositories are rare in the
+  history may get fewer than `limit` rows while older runs exist; list items
+  carry no cost, outcome or branch (those are log reads, on
+  `/api/runs/<id>`). A store-level repository filter is the fix if either
+  bites.
+- **Not built here, by the plan's own scoping:** the inbound MCP server
+  (lane 1.3b — the read views are shaped so its tools call
+  `run-read.server.ts` as thin adapters), a CLI command for tokens, and any
+  repository scoping for people (owner decision: tokens only). HTML pages
+  and `/events` are `403` for a token by design; a token polls
+  `/api/runs/<id>` instead of the dashboard's change feed.
+
+Found live while proving it, fixed in the same branch: a `RunMeta.repo`
+holding a clone URL instead of its slug made every scoped read of that run
+a `404` — fail-closed, and wrong; `repoOfRun` now folds a stored key the way
+every other repo reader does.
+
 ## 2026-11-14 — SHIP-02: the forge token was reachable from the workspace the agent controls (tier 1 fixed, tier 2 open)
 
 Found by the wave-1 release review and reproduced through Ship's own

@@ -4,6 +4,49 @@ All notable changes to Teploy Ship are recorded here.
 
 ## [Unreleased]
 
+### Added
+- **Scoped API tokens: named, revocable, read-only credentials for scripts and
+  agents** (`Authorization: Bearer tps_…`). A token is minted by an admin
+  (Settings → Team & access → API tokens, or `POST /api/tokens`), stored as
+  the SHA-256 of its plaintext — shown once, at minting — and carries a
+  capability set (`runs:status`, or the wider `runs:content`), a required
+  allowlist of exact `owner/repo` repositories, an optional expiry and a
+  revocation. It is its own principal: a viewer that reaches run-read routes
+  only, and `403` on Settings, every page, every write route and on minting
+  or listing other tokens. Revoking or expiring one takes effect on its next
+  request. `SHIP_WEB_TOKEN` is unchanged. Works on the file, Nucleus and
+  PostgreSQL stores (migrations 011 and 012).
+- **JSON run endpoints, in two views.** `GET /api/runs` (recent runs; `limit`,
+  `offset`, `repo`, `state`), `GET /api/runs/<id>` and `GET /api/runs/<id>/result`.
+  The status view is what a run is — id, repository, state, timestamps, branch
+  and pull request, cost and usage, error class — and nothing a run said; the
+  content view is what it said (task, plan, conversation, diffs, summary,
+  findings, verification with output, timeline, steps, ancestors). A
+  `runs:status` token never receives a content field; `runs:content` reads
+  the content with Ship's existing redaction applied once at the boundary.
+  That redaction is best-effort: content **may include secrets that a tool
+  printed**.
+- **`mayViewRun` now decides per run, on every run read.** It used to return
+  true for any viewer and only the artifact route called it. A signed-in
+  person keeps today's behaviour (every run); a scoped token views a run only
+  when its repository is in the allowlist. Applied to the run page and its
+  payload, the runs list, findings, live view, thread, workspace and
+  artifacts; a run outside the allowlist is the same `404` an unknown run
+  gets, and a parent link to one is left out rather than named.
+- **A read audit.** Every run a scoped token reads is recorded — token id,
+  run id, view, time — before it is served, and a read that cannot be
+  recorded is refused rather than served unaudited. It has no retention rule
+  yet (see `AUDIT_OPEN.md`).
+- `scripts/smoke-scoped-tokens.mjs`: drives the built server on an isolated
+  state directory over the whole of the above through real HTTP.
+
+### Docs
+- `docs/API_TOKENS.md` covers scoped API tokens: minting, the three JSON run
+  endpoints and their two views, the best-effort redaction on content
+  ("may include secrets that tools printed"), repository matching, the read
+  audit and what is deliberately not in this release. README, DEPLOY §1b,
+  HTTP_CLIENT and scan.md point to it.
+
 ## [0.5.1] - 2026-11-30
 
 ### Security

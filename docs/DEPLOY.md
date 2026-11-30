@@ -208,6 +208,19 @@ change). Passwords are scrypt-hashed; sessions are stateless signed
 cookies and a local user's role is re-read from the store on every
 request, so a demotion takes effect immediately.
 
+### Scoped API tokens
+
+A script or agent that reads runs should not hold `SHIP_WEB_TOKEN`. Mint it
+a scoped API token instead (Settings → Team & access → API tokens, or
+`POST /api/tokens`): named, revocable, bound to an allowlist of `owner/repo`
+repositories, and read-only — it can never approve, launch or change
+anything, and it answers `403` on every page, every write route and on
+minting further tokens. `runs:status` reads what a run is (state, times,
+pull request, cost); `runs:content` additionally reads what it said, under a
+best-effort redaction that may still include secrets a tool printed. Every
+read a token makes is recorded. Details and the endpoints:
+[docs/API_TOKENS.md](API_TOKENS.md).
+
 ### Accounts: bootstrapping the first admin
 
 A fresh install has no local account, which used to leave `SHIP_WEB_TOKEN`
