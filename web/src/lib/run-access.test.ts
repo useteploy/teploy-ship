@@ -133,6 +133,20 @@ test("repoOfRun reads the repository from meta, and from the run-started input f
   assert.equal(await runRepoOf(runtime, "run-nope"), undefined);
 });
 
+test("a RunMeta.repo that holds a reference instead of its slug is reduced, not trusted and not refused", async () => {
+  // Found live: a store seeded out of contract made every scoped read of the
+  // run a 404 — fail-closed, but wrong. Every other reader of a stored repo
+  // key folds it; so does the one place that answers "which repository".
+  await runtime.saveMeta({ runId: "run-ref", task: "ref", status: "completed", model: "m", createdAt: AT, updatedAt: AT, repo: "https://github.com/Acme/API.git" });
+  assert.equal(repoOfRun({ repo: "https://github.com/Acme/API.git" }, []), "acme/api");
+  assert.equal(repoOfRun({ repo: "Acme/API" }, []), "acme/api");
+  assert.equal(repoOfRun({ repo: "acme/api" }, []), "acme/api", "a slug is left as it is");
+  assert.equal(await runRepoOf(runtime, "run-ref"), "acme/api");
+  const grant = { user: "token:x", role: "viewer" as const, token: { id: "x", name: "n", capabilities: ["runs:status" as const, "runs:content" as const], repos: ["acme/api"] } };
+  assert.equal(await mayViewRun(grant, "run-ref"), true, "by the real rule against the store");
+  assert.equal(await mayViewRun({ ...grant, token: { ...grant.token, repos: ["other/api"] } }, "run-ref"), false, "and still only the allowlisted repository");
+});
+
 // ── Acceptance: a repo-A token gets 404 on any repo-B run, its ancestors, artifacts and stream ──
 
 test("every read route answers a repo-A token 404 for a repo-B run and its child — the answer an unknown run gets", async () => {

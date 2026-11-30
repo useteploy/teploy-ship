@@ -48,9 +48,15 @@ export async function mayViewRun(user: Principal, runId: string, deps: RunAccess
  * already been read: RunMeta.repo (recorded at enqueue), else the
  * `run-started` input reduced the same way for a run that predates the field.
  * Undefined for a workspace-only run, and for no run at all.
+ *
+ * RunMeta.repo is a slug by contract — enqueue stores `repoSlug(url)`, never
+ * the reference — but a hand-edited or migrated store can hold anything, and
+ * every other reader of a stored repo key here folds it (`repoSlug(x) ?? x`,
+ * see scoped-repo-stats.ts). So a value that is a reference is reduced; one
+ * that is neither is compared as it is, which matches no allowlist.
  */
 export function repoOfRun(meta: Pick<RunMeta, "repo"> | null | undefined, events: readonly WorkflowEvent[]): string | undefined {
-  if (meta?.repo !== undefined && meta.repo !== "") return meta.repo;
+  if (meta?.repo !== undefined && meta.repo !== "") return repoSlug(meta.repo) ?? meta.repo.trim().toLowerCase();
   const started = events.find((e) => e.type === "run-started");
   const input = (started?.data as { input?: { repo?: unknown } } | undefined)?.input;
   return typeof input?.repo === "string" ? (repoSlug(input.repo) ?? undefined) : undefined;
@@ -59,7 +65,8 @@ export function repoOfRun(meta: Pick<RunMeta, "repo"> | null | undefined, events
 /** A run's repository, reading its meta and — only if meta does not say — its log. */
 export async function runRepoOf(runtime: Pick<ShipRuntime, "loadMeta" | "store">, runId: string): Promise<string | undefined> {
   const meta = await runtime.loadMeta(runId);
-  if (meta !== null && meta.repo !== undefined && meta.repo !== "") return meta.repo;
+  const fromMeta = repoOfRun(meta, []);
+  if (fromMeta !== undefined) return fromMeta;
   return repoOfRun(meta, await runtime.store.load(runId));
 }
 

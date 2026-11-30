@@ -459,7 +459,7 @@ export async function runListResponse(deps: RunReadDeps, user: Principal, query:
     if (state !== null && state !== "" && meta.status !== state) continue;
     // A run that predates RunMeta.repo is placed by its log — looked up only
     // for a token, which is the only caller the answer can differ for.
-    const runRepo = meta.repo ?? (user.token !== undefined ? await runRepoOf(runtime, meta.runId) : undefined);
+    const runRepo = repoOfRun(meta, []) ?? (user.token !== undefined ? await runRepoOf(runtime, meta.runId) : undefined);
     if (repoFilter !== undefined && runRepo !== repoFilter) continue;
     if (!(await decide(user, meta.runId, { repoOf: async () => runRepo }))) continue;
     visible.push(meta);
