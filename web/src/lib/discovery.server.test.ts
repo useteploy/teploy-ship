@@ -15,7 +15,7 @@ import { DISCOVERY_PATH, ensureInstanceId } from "../../../dist/discovery.js";
  * operator declares the port private with SHIP_DISCOVERY.
  */
 
-const ENV_KEYS = ["SHIP_DISCOVERY", "SHIP_VERSION", "SHIP_DASHBOARD_URL", "SHIP_PUBLIC_URL", "SHIP_DASH_INTAKE_SECRET"] as const;
+const ENV_KEYS = ["SHIP_DISCOVERY", "SHIP_VERSION", "SHIP_DASHBOARD_URL", "SHIP_PUBLIC_URL", "SHIP_DASH_INTAKE_SECRET", "SHIP_MCP_SERVER"] as const;
 
 async function withEnv(over: Record<string, string | undefined>, fn: () => Promise<void>): Promise<void> {
   const saved: Record<string, string | undefined> = {};
@@ -78,6 +78,21 @@ test("enabled but the store cannot produce an identity: 503, never a half-made d
     const res = await handleDiscovery({ instanceId: async () => { throw new Error("store down"); } });
     assert.equal(res.status, 503);
   });
+});
+
+test("the mcp capability is advertised only while the inbound MCP server is armed (lane 1.3b)", async () => {
+  // Same posture as dash_intake above: a capability is a promise the
+  // deployment can keep, and POST /api/mcp answers 404 until the flag is on.
+  await withEnv({ SHIP_DISCOVERY: "on", SHIP_MCP_SERVER: "on" }, async () => {
+    const doc = (await (await handleDiscovery({ instanceId: async () => "id-1" })).json()) as { capabilities: string[] };
+    assert.deepEqual(doc.capabilities, ["mcp"]);
+  });
+  for (const off of [{}, { SHIP_MCP_SERVER: "" }, { SHIP_MCP_SERVER: "0" }, { SHIP_MCP_SERVER: "off" }]) {
+    await withEnv({ SHIP_DISCOVERY: "on", ...off }, async () => {
+      const doc = (await (await handleDiscovery({ instanceId: async () => "id-1" })).json()) as { capabilities: string[] };
+      assert.deepEqual(doc.capabilities, [], JSON.stringify(off));
+    });
+  }
 });
 
 test("the served instance id is the persisted one across requests", async () => {
