@@ -4,6 +4,8 @@ All notable changes to Teploy Ship are recorded here.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-11-30
+
 ### Added
 - **Scoped API tokens: named, revocable, read-only credentials for scripts and
   agents** (`Authorization: Bearer tps_…`). A token is minted by an admin
