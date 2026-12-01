@@ -218,7 +218,9 @@ anything, and it answers `403` on every page, every write route and on
 minting further tokens. `runs:status` reads what a run is (state, times,
 pull request, cost); `runs:content` additionally reads what it said, under a
 best-effort redaction that may still include secrets a tool printed. Every
-read a token makes is recorded. Details and the endpoints:
+read a token makes is recorded. An agent can use the same token over MCP
+(`SHIP_MCP_SERVER=on`, `POST /api/mcp`) — the same three reads, nothing
+more. Details and the endpoints:
 [docs/API_TOKENS.md](API_TOKENS.md).
 
 ### Accounts: bootstrapping the first admin
@@ -298,6 +300,7 @@ cookies minted without `Secure`.
 | `SHIP_PUBLIC_URL` | _(none)_ | The external URL Ship is reached at, e.g. `https://ship.example.com`. Authoritative when set — use this behind a proxy in preference to `SHIP_TRUST_PROXY`. Also makes run links in notifications clickable and shows full webhook URLs on `/sources`. |
 | `SHIP_TRUST_PROXY` | _(unset)_ | Set to `1` to believe `X-Forwarded-Proto`/`X-Forwarded-Host`. Only set this when a reverse proxy you control is the sole path to Ship. |
 | `SHIP_DISCOVERY` | off | Serve `/.well-known/teploy.json` so a Teploy Dash can recognise this instance (see [Sibling discovery](#sibling-discovery-programme-b)). Off by default because this one port also carries the webhook receivers; turn it on only when the port is not internet-facing. |
+| `SHIP_MCP_SERVER` | off | **Set on the web process** (the Side column says worker only because the flag's grammar lives in the ship package; nothing but the web process serves the endpoint). Serve the inbound MCP server at `POST /api/mcp` for scoped API tokens: three read tools over the same services as the JSON run endpoints, for an agent with a `tps_` token. Off by default; while off the path answers `404`. While on, a browser's `Origin` must be `SHIP_PUBLIC_URL` (or `SHIP_DASHBOARD_URL`). See [Scoped API tokens](#scoped-api-tokens) and [docs/API_TOKENS.md](API_TOKENS.md). |
 | `SHIP_DASHBOARD_URL` | _(falls back to `SHIP_PUBLIC_URL`)_ | The dashboard URL published in the discovery document when it differs from the public URL (nothing else reads it). |
 
 If you terminate TLS at a proxy, set one of these — otherwise Ship sees a

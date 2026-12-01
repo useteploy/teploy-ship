@@ -11,8 +11,9 @@ This client submits and decides work, so it needs the admin master credential.
 A caller that only reads runs should not hold that: give it a scoped API token
 (`Authorization: Bearer tps_…`) — named, revocable, bound to an allowlist of
 repositories, read-only — and read `GET /api/runs`, `GET /api/runs/<id>` and,
-with `runs:content`, `GET /api/runs/<id>/result`. See
-[docs/API_TOKENS.md](API_TOKENS.md).
+with `runs:content`, `GET /api/runs/<id>/result`. An MCP client reads the
+same three views at `POST /api/mcp` with that token (`SHIP_MCP_SERVER=on`).
+See [docs/API_TOKENS.md](API_TOKENS.md).
 
 ```js
 import { randomUUID } from 'node:crypto';
