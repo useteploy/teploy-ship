@@ -12,6 +12,7 @@ declare module "@neutron-build/core" {
     | "/api/event-sources"
     | "/api/incidents/intake"
     | "/api/incidents/intake/dash"
+    | "/api/mcp"
     | "/api/policies"
     | "/api/runs"
     | `/api/runs/${string}`

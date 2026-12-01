@@ -83,6 +83,7 @@ function isExempt(gate: string): boolean {
   return (
     gate === "/login" || gate === "/health" || gate.startsWith("/hooks/") || gate.startsWith("/bulletin/") || gate.startsWith("/oidc/") ||
     gate.startsWith("/assets/") || gate === "/favicon.ico" || gate === "/api/incidents/intake" || gate === "/api/incidents/intake/dash" ||
+    gate === "/api/mcp" || // authenticates itself with a scoped token only (lib/mcp.server.ts)
     gate === "/.well-known/teploy.json"
   );
 }
