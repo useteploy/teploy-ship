@@ -1,5 +1,90 @@
 # Open audit items
 
+## 2026-11-30 — Inbound MCP server (lane 1.3b): what is proven, and what is left open
+
+An agent can now read runs through `POST /api/mcp` with a scoped API
+token, off until `SHIP_MCP_SERVER=on`. Built on branch `feat/inbound-mcp`
+(`src/mcp-server.ts`, the pure protocol half; `web/src/lib/mcp.server.ts`,
+the HTTP half; `web/src/routes/api/mcp.tsx`; `docs/API_TOKENS.md`). Three
+read-only tools — `ship_runs_list`, `ship_run_status`, `ship_run_result` —
+each call the exact function behind a JSON run endpoint and return its
+body, so `mayViewRun`, the status/content split, the redaction, the read
+audit and the no-write rule are lane 1.3a's own and nothing is implemented
+twice.
+
+**Verified:** `pnpm run lint`, `pnpm test` (root), `npx tsc --noEmit`,
+`cd web && pnpm test` (432) and `cd web && pnpm run build`, plus
+`scripts/smoke-inbound-mcp.mjs` against the BUILT server, started twice on
+an isolated state dir (the flag off, then on): 48 checks over real HTTP.
+Through the server, the router and the layout middleware as wired: `404`
+while off; `405` on `GET`; the master token, a signed-in admin session and
+nobody are `401`; `Origin` on the configured public origin passes while
+`Host` is the internal address, and `Origin == Host == attacker` — sent
+with a chosen Host, the DNS-rebinding shape — is `403`; each tool's text is
+byte for byte the JSON endpoint's body for the same token; a repo-A token
+gets the unknown run's not-found for the repo-B run on both tools; a
+status-only token neither sees nor calls `ship_run_result`; audit parity
+for the list, the status and a result with its ancestor; the runtime config
+unchanged; a revoked token is `401` on its next call; nothing at rest or in
+the log that should not be.
+
+**Design decisions an operator should know:**
+
+- **The route is exempt from the layout's session gate by exact path**, like
+  the HMAC-authenticated intake routes, because the middleware would refuse a
+  token's POST as a viewer's mutation and its CSRF check is a
+  Host-equals-Origin rule — the rule DNS rebinding defeats. The handler
+  applies every gate the middleware would have, more strictly, and the
+  exemption is pinned to the one path by test.
+- **A capability refusal is a tool result (`isError`), not a protocol
+  error**, naming the capability — Dash's convention, and what an agent can
+  act on. Unknown tools and bad arguments are `-32602`.
+- **`SHIP_WEB_TOKEN` is refused by name** (a constant-time compare before the
+  token store is touched), so the rule does not depend on the master
+  credential happening not to look like a `tps_` value.
+
+**Open, with reasons:**
+
+- **No live MCP client has connected yet.** The smoke drives the wire shape
+  a Streamable-HTTP client sends — JSON-RPC with a static `Authorization`
+  header, `Accept: application/json, text/event-stream`,
+  `MCP-Protocol-Version` — by hand, and proves the server's side of
+  initialize → notifications/initialized → tools/list → tools/call. It is
+  not a particular client's implementation of that shape. Owed: one
+  `claude mcp add --transport http … --header "Authorization: Bearer …"`
+  against a live instance with `SHIP_MCP_SERVER=on`, then `claude mcp list`
+  showing `teploy-ship: connected` and one call of each tool.
+- **Content redaction is best-effort, and `ship_run_result` puts it one
+  call away from an agent.** The owner's accepted residual from lane 1.3a,
+  unchanged; the caveat is now on the tool's own description and in the
+  server's `instructions`, so the model reads it before choosing the tool.
+  A token granted to an agent should be `runs:status` unless the agent needs
+  what a run said.
+- **A loopback `Origin` is accepted while `NODE_ENV` is not `production`.**
+  The container image sets `production`, so a deployment answers only its
+  configured origin. A deployment run outside the image with `NODE_ENV`
+  unset — `pnpm run preview` by hand, say — accepts `http://localhost:*`:
+  bounded, since it still takes a page served from the server's own loopback
+  *and* a valid token, but it is a difference between the image and a bare
+  process, recorded here so nobody is surprised by it.
+- **An MCP client that polls grows the read audit.** `ship_runs_list` is a
+  read of each run it returns, so a client polling every few seconds writes
+  one row per run per poll — the retention item in the 1.3a entry below, with
+  a client that will actually do it. The token's last-used stamp is
+  throttled to one write a minute; the audit is not throttled, by design (a
+  served read is a recorded read).
+- **The Nucleus and PostgreSQL stores were not exercised against a live
+  engine by this lane either.** The handler adds nothing store-specific: it
+  verifies through `ApiTokenStore.verify` and reads through the run-read
+  services, both already covered by 1.3a's engine check.
+- **Tool results are JSON in a text block; no `structuredContent`.** Every
+  client reads the text form, and the views have optional fields a schema
+  would only restate loosely. Revisit if a client wants typed results.
+- **Three protocol versions are negotiated** (2025-03-26, 2025-06-18,
+  2025-11-25); a client naming anything else, in `initialize` or the
+  `MCP-Protocol-Version` header, gets the latest in the former and a `400`
+  in the latter, as the transport specifies.
+
 ## 2026-11-30 — Scoped API tokens (lane 1.3a): what is proven, and what is left open
 
 Ship's only machine credential was `SHIP_WEB_TOKEN`, an admin: every script
@@ -116,12 +201,13 @@ test asserting the fixed behaviour:
   exist; list items carry no cost, outcome, pull request or branch (those
   are log reads, on `/api/runs/<id>`). A store-level repository filter is
   the fix if either bites.
-- **Not built here, by the plan's own scoping:** the inbound MCP server
-  (lane 1.3b — the read views are shaped so its tools call
-  `run-read.server.ts` as thin adapters), a CLI command for tokens, and any
-  repository scoping for people (owner decision: tokens only). HTML pages
-  and `/events` are `403` for a token by design; a token polls
-  `/api/runs/<id>` instead of the dashboard's change feed.
+- **Not built here, by the plan's own scoping:** a CLI command for tokens,
+  and any repository scoping for people (owner decision: tokens only). The
+  inbound MCP server (lane 1.3b) was not built in this lane either; it is
+  now — see the entry above — and its tools call
+  `run-read.server.ts` directly as thin adapters, as this lane shaped them
+  to. HTML pages and `/events` are `403` for a token by design; a token
+  polls `/api/runs/<id>` instead of the dashboard's change feed.
 
 Found live while proving it, fixed in the same branch: a `RunMeta.repo`
 holding a clone URL instead of its slug made every scoped read of that run

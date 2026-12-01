@@ -150,6 +150,7 @@ export const ROUTE_ACCESS = {
   "/hooks/events/:source": { action: "public", note: "per-source HMAC or token" },
   "/api/incidents/intake": { action: "public", note: "Observe signature" },
   "/api/incidents/intake/dash": { action: "public", note: "X-Teploy-Signature" },
+  "/api/mcp": { loader: "public", action: "public", note: "inbound MCP (JSON-RPC over POST): 404 unless SHIP_MCP_SERVER; authenticates itself with a scoped API token only — 401 for the master token, a session or nobody; GET is 405" },
   "/.well-known/teploy.json": { loader: "public", note: "discovery document, 404 unless SHIP_DISCOVERY" },
 } as const satisfies Record<string, RouteAccess>;
 

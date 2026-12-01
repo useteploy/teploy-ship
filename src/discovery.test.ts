@@ -9,6 +9,7 @@ import {
   discoveryDoc,
   ensureInstanceId,
 } from "./discovery.js";
+import { mcpServerEnabled } from "./mcp-server.js";
 
 /**
  * Programme B — the discovery document is a contract with Dash, so its shape,
@@ -52,6 +53,20 @@ test("dash_intake is advertised only while the dash intake secret is armed", () 
   assert.deepEqual(discoveryCapabilities({}), []);
   assert.deepEqual(discoveryCapabilities({ SHIP_DASH_INTAKE_SECRET: "  " }), []);
   assert.deepEqual(discoveryCapabilities({ SHIP_DASH_INTAKE_SECRET: "s3cret" }), ["dash_intake"]);
+});
+
+test("mcp is advertised only while the inbound MCP server is armed — the same flag that serves POST /api/mcp", () => {
+  assert.deepEqual(discoveryCapabilities({ SHIP_MCP_SERVER: "" }), [], "unset is off");
+  assert.deepEqual(discoveryCapabilities({ SHIP_MCP_SERVER: "0" }), [], "0 is off");
+  assert.deepEqual(discoveryCapabilities({ SHIP_MCP_SERVER: "off" }), [], "off is off");
+  assert.deepEqual(discoveryCapabilities({ SHIP_MCP_SERVER: "on" }), ["mcp"]);
+  assert.deepEqual(discoveryCapabilities({ SHIP_MCP_SERVER: "1", SHIP_DASH_INTAKE_SECRET: "s" }), ["dash_intake", "mcp"], "both capabilities together");
+  // The document and the endpoint read one grammar: whatever advertises the
+  // capability is whatever serves the route, by construction.
+  for (const value of ["", " ", "0", "false", "no", "off", "1", "on", "true", "yes", " TRUE "]) {
+    const env = { SHIP_MCP_SERVER: value };
+    assert.equal(discoveryCapabilities(env).includes("mcp"), mcpServerEnabled(env), `"${value}"`);
+  }
 });
 
 test("the serialized document carries no credential from the environment", () => {

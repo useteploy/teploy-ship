@@ -109,7 +109,16 @@ const authorizeRequest: MiddlewareFn = async (request, _context, next) => {
   // port also carries the internet-facing webhook receivers (see
   // lib/discovery.server.ts). The exemption only removes the login
   // redirect; it grants nothing the route does not re-check.
-  if (path === "/login" || path === "/health" || path.startsWith("/hooks/") || path.startsWith("/bulletin/") || path.startsWith("/oidc/") || path.startsWith("/assets/") || path === "/favicon.ico" || path === "/api/incidents/intake" || path === "/api/incidents/intake/dash" || path === "/.well-known/teploy.json") {
+  // /api/mcp is the inbound MCP server (lane 1.3b), matched exactly. It
+  // authenticates inside the handler with a scoped API token and nothing
+  // else — the master token, a session and nobody are 401 there — and 404s
+  // until SHIP_MCP_SERVER is on. It cannot go through this gate: the token
+  // is a viewer and this gate refuses a viewer's POST as a mutation, and
+  // the cross-origin check below compares Origin to Host, which under DNS
+  // rebinding is the attacker's own pair; the handler compares Origin to
+  // the configured public origin instead. As above, the exemption grants
+  // nothing the handler does not re-check, more strictly.
+  if (path === "/login" || path === "/health" || path.startsWith("/hooks/") || path.startsWith("/bulletin/") || path.startsWith("/oidc/") || path.startsWith("/assets/") || path === "/favicon.ico" || path === "/api/incidents/intake" || path === "/api/incidents/intake/dash" || path === "/api/mcp" || path === "/.well-known/teploy.json") {
     return next();
   }
 

@@ -33,6 +33,8 @@
  * injected.
  */
 
+import { mcpServerEnabled } from "./mcp-server.js";
+
 /** The one path the document is served on. Part of the family contract. */
 export const DISCOVERY_PATH = "/.well-known/teploy.json";
 
@@ -86,6 +88,10 @@ export function discoveryDashboardURL(env: NodeJS.ProcessEnv): string {
 export function discoveryCapabilities(env: NodeJS.ProcessEnv): string[] {
   const caps: string[] = [];
   if ((env.SHIP_DASH_INTAKE_SECRET ?? "").trim() !== "") caps.push("dash_intake");
+  // The inbound MCP server (lane 1.3b) is advertised exactly while it is
+  // armed: the flag that serves POST /api/mcp is the one read here, so the
+  // document can never promise an endpoint that answers 404.
+  if (mcpServerEnabled(env)) caps.push("mcp");
   return caps;
 }
 

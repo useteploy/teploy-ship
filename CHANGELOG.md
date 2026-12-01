@@ -50,6 +50,26 @@ All notable changes to Teploy Ship are recorded here.
   state directory over the whole of the above through real HTTP.
   `scripts/check-scoped-tokens-pg.mjs`: the same stores against a real
   PostgreSQL or Nucleus engine, run by hand.
+- **An inbound MCP server for agents, off by default.** With
+  `SHIP_MCP_SERVER=on` on the web process, `POST /api/mcp` speaks MCP
+  (Streamable HTTP, JSON-RPC 2.0, 2025-11-25; stateless, `GET` is `405`)
+  and offers three read-only tools: `ship_runs_list`, `ship_run_status` and
+  `ship_run_result`. Each is a thin adapter over the exact service its JSON
+  endpoint calls and returns that endpoint's body, so the allowlist, the
+  status/content split, the best-effort redaction, the read audit and the
+  no-write rule are the JSON endpoints' own, with no second implementation.
+  Only a scoped API token authenticates: `SHIP_WEB_TOKEN` and a dashboard
+  session are `401`, the master credential being one that must never reach
+  an agent. The token is verified on every call, `tools/list` shows only
+  what its capabilities allow, and a call to a tool it may not use is
+  refused with the capability named. Arguments are strict (unknown, null or
+  mistyped is `-32602`), the body is capped at 64 KiB, batches are refused,
+  and an internal failure answers `-32603` with no detail. A browser's
+  `Origin` must be the configured public origin — never the request's own
+  `Host`, which under DNS rebinding is the attacker's; a loopback origin
+  passes only off production. `/.well-known/teploy.json` advertises `mcp`
+  only while the flag is on. `scripts/smoke-inbound-mcp.mjs`: the built
+  server, twice (off, then on), over real HTTP.
 
 ### Docs
 - `docs/API_TOKENS.md` covers scoped API tokens: minting, the three JSON run
@@ -59,6 +79,12 @@ All notable changes to Teploy Ship are recorded here.
   matching, the read audit, the single-process file store and what is
   deliberately not in this release. README, DEPLOY §1b, HTTP_CLIENT and
   scan.md point to it.
+- `docs/API_TOKENS.md` gains an MCP section: the three tools, the
+  scoped-token-only rule, the Origin rule, strict arguments, and a Claude
+  Code `.mcp.json` with a static `Authorization` header (plus the
+  user-scope form that keeps the token out of a repository).
+  `SHIP_MCP_SERVER` is in DEPLOY's flag table and `docs/FLAGS.md`
+  (regenerated).
 
 ## [0.5.1] - 2026-11-30
 

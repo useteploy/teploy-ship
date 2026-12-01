@@ -91,7 +91,9 @@ Akiroo or direct store access.
 — mint a named, revocable token that reads runs of named repositories and
 nothing else (`GET /api/runs`, `/api/runs/<id>`, `/api/runs/<id>/result`),
 instead of handing out the admin `SHIP_WEB_TOKEN`. Every read it makes is
-recorded.
+recorded. An MCP client (Claude Code, an IDE) can use the same token at
+`POST /api/mcp` — three read-only tools over the same endpoints — once
+`SHIP_MCP_SERVER=on`; the master token is refused there.
 
 **First time? [docs/QUICKSTART.md](docs/QUICKSTART.md)** — nothing to a pull
 request that carries its test result, skipping everything

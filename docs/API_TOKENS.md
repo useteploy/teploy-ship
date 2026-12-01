@@ -91,6 +91,9 @@ looked at to find the caller's. The answer is `runs`, `total`, `offset` and
 `limit`, and `total` counts only the runs the caller may read: a token
 learns nothing about runs outside its allowlist, not how many there are.
 
+An agent can read the same three views over MCP; see
+[MCP](#mcp-the-same-reads-for-an-agent).
+
 ```sh
 curl -sS "$SHIP_URL/api/runs?repo=acme/api&state=failed&limit=5" \
   -H "authorization: Bearer $TOKEN"
@@ -205,6 +208,75 @@ and the runtime configuration is exactly what it was before the read. The
 only traces a token's read leaves are its audit rows and the token's own
 last-used time.
 
+## MCP: the same reads, for an agent
+
+An agent that speaks MCP (Claude Code, an IDE's assistant) can be given a
+scoped token too. `POST /api/mcp` is an MCP server (Streamable HTTP,
+JSON-RPC 2.0, MCP 2025-11-25): stateless, no server push, `GET` is `405`.
+It is **off** until `SHIP_MCP_SERVER=on` is set on the web process; until
+then the path answers `404` and serves nothing.
+
+| Tool | Needs | Answers |
+|---|---|---|
+| `ship_runs_list` | `runs:status` | the list: `GET /api/runs` (`repo`, `limit`) |
+| `ship_run_status` | `runs:status` | the status view: `GET /api/runs/<id>` |
+| `ship_run_result` | `runs:content` | the content view: `GET /api/runs/<id>/result` |
+
+Each tool is a thin adapter over the exact service its JSON endpoint calls,
+and returns that endpoint's body as text. Everything this document says
+about the JSON endpoints holds for the tools, word for word: the allowlist
+on every run (a run outside it is "not found", the same as an unknown run),
+the status/content split, the best-effort redaction (which **may include
+secrets that a tool printed**), a read-audit row for every run served, and
+no write. There is no second implementation to drift.
+
+- **Only a scoped token authenticates.** Send it as
+  `Authorization: Bearer tps_…`. `SHIP_WEB_TOKEN` and a dashboard session
+  are `401`: the master credential is an admin, and it is never handed to an
+  agent.
+- **The token is checked on every call.** Revoking or expiring one is `401`
+  on the next request, whatever its method.
+- **`tools/list` shows what the token may call.** A `runs:status` token does
+  not see `ship_run_result`, and a call to it is refused with the capability
+  named — the same refusal for a run the token may read and one it may not.
+- **Arguments are strict.** An unknown, null or mistyped argument is
+  `-32602`; nothing is ignored. The body is capped at 64 KiB, JSON-RPC
+  batches are refused, and a store that fails answers `-32603` with no
+  internal detail (the reason is in the server log).
+- **A browser's `Origin` must be the configured public origin**
+  (`SHIP_PUBLIC_URL`, or `SHIP_DASHBOARD_URL`), compared whole. A loopback
+  origin (`localhost`, `127.0.0.1`) is accepted only where `NODE_ENV` is not
+  `production` — the container image sets it — so a browser-based client
+  works against a laptop dev server. The request's `Host` is never the
+  reference: under DNS rebinding it is the attacker's own value.
+
+### Claude Code
+
+A project-scoped `.mcp.json` with a static header:
+
+```json
+{
+  "mcpServers": {
+    "teploy-ship": {
+      "type": "http",
+      "url": "https://ship.example.com/api/mcp",
+      "headers": { "Authorization": "Bearer tps_…" }
+    }
+  }
+}
+```
+
+or, keeping the token out of the repository, in the user scope:
+
+```sh
+claude mcp add --transport http --scope user teploy-ship \
+  https://ship.example.com/api/mcp --header "Authorization: Bearer tps_…"
+```
+
+The header is static, so the token is in the file: never commit a
+`.mcp.json` that carries one. Grant the narrowest token that does the job —
+`runs:status`, unless the agent needs to read what a run said.
+
 ## Storage and upgrades
 
 Tokens live in `ship_api_tokens` (`api-tokens.json` on the file store) and
@@ -246,6 +318,21 @@ handler-level tests in `web/src/lib/run-access.test.ts`, `run-read.test.ts`,
 cannot — the Settings form posts, the middleware and every handler called on
 their own.
 
+The inbound MCP server has its own, on the same built server:
+
+```sh
+cd web && pnpm run build && cd ..
+node scripts/smoke-inbound-mcp.mjs
+```
+
+It starts the server twice — `SHIP_MCP_SERVER` off, then on — and checks the
+claims of the MCP section as a client meets them: the `404` while off, the
+`401` for the master token and for a signed-in session, the `405` on `GET`,
+the Origin rule including the DNS-rebinding shape, each tool byte for byte
+the JSON endpoint's body, the audit rows, no write, and a revoked token
+refused on its next call. `web/src/lib/mcp.server.test.ts` and
+`src/mcp-server.test.ts` cover the rest at the handler and protocol seams.
+
 For the stores against a real engine there is a second check, which needs an
 isolated PostgreSQL or Nucleus and is run by hand:
 
@@ -264,10 +351,10 @@ production store.
 
 ## Not in this release
 
-- An inbound MCP server. The token store and the read views are shaped so its
-  tools (`ship_runs_list`, `ship_run_status`, `ship_run_result`) call
-  `web/src/lib/run-read.server.ts` directly as thin adapters; none is built
-  here.
+- A write tool over MCP. The server is read-only by construction: run
+  submission or a decision through it is remote code execution plus spend,
+  and needs project, budget, identity and replay rules first.
+- OAuth for MCP clients. A static bearer header, for now.
 - A CLI command to mint or revoke a token. The Settings page and `/api/tokens`
   are the two entry points.
 - Repository scoping for people. A signed-in viewer still reads every run.
