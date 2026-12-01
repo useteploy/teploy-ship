@@ -194,7 +194,7 @@ async function configSnapshot(): Promise<string> {
 
 // ── A. The endpoint ──────────────────────────────────────────────────────
 
-test("flag off: POST /api/mcp is 404 for every caller, and so is GET — the answer an unknown path gets", async () => {
+test("flag off: POST /api/mcp is 404 for every caller, and so is GET", async () => {
   for (const off of [{}, { SHIP_MCP_SERVER: "" }, { SHIP_MCP_SERVER: "0" }, { SHIP_MCP_SERVER: "off" }]) {
     const env = { SHIP_WEB_TOKEN: MASTER, ...off };
     for (const headers of [{}, bearer(tokContent.plaintext), bearer(MASTER), { cookie: `${SESSION_COOKIE}=${signSession({ user: "token", role: "admin" })}` }]) {

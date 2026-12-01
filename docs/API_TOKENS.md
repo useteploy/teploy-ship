@@ -214,7 +214,7 @@ An agent that speaks MCP (Claude Code, an IDE's assistant) can be given a
 scoped token too. `POST /api/mcp` is an MCP server (Streamable HTTP,
 JSON-RPC 2.0, MCP 2025-11-25): stateless, no server push, `GET` is `405`.
 It is **off** until `SHIP_MCP_SERVER=on` is set on the web process; until
-then the path answers `404`, the same as an unknown path.
+then the path answers `404` and serves nothing.
 
 | Tool | Needs | Answers |
 |---|---|---|

@@ -107,7 +107,7 @@ function json(status: number, body: unknown, headers: Record<string, string> = {
   return new Response(JSON.stringify(body), { status, headers: { ...JSON_HEADERS, ...headers } });
 }
 
-/** The same answer an unknown path gets, so an off instance reveals nothing about the endpoint. */
+/** A plain 404 while the flag is off. Its body differs from the framework's unknown-path problem document, so a prober can tell this build has the route; it cannot tell whether the route is armed beyond that it answers nothing. */
 function notFound(): Response {
   return json(404, { title: "not found" });
 }

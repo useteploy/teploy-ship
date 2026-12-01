@@ -180,10 +180,14 @@ export function initializeVersion(params: Record<string, unknown>): ParamsOk<str
   return { ok: true, value: version };
 }
 
-/** `tools/call` params: a tool `name`, and `arguments` as an object when present. Nothing else is accepted. */
+/**
+ * `tools/call` params: a tool `name`, and `arguments` as an object when
+ * present. `_meta` is the protocol's reserved field (clients such as Claude
+ * Code send it on every call) and is accepted and ignored. Nothing else is.
+ */
 export function callParams(params: Record<string, unknown>): ParamsOk<{ name: string; args: unknown }> {
   for (const key of Object.keys(params)) {
-    if (key !== "name" && key !== "arguments") return { ok: false, message: `invalid params: unknown field "${key}" in tools/call params` };
+    if (key !== "name" && key !== "arguments" && key !== "_meta") return { ok: false, message: `invalid params: unknown field "${key}" in tools/call params` };
   }
   const name = params.name;
   if (typeof name !== "string" || name === "") return { ok: false, message: "invalid params: tools/call needs a tool name" };
@@ -309,7 +313,9 @@ export function validateToolArguments(tool: McpToolSpec, args: unknown): string 
   if (!isPlainObject(supplied)) return "arguments must be an object";
   const properties = tool.inputSchema.properties;
   for (const [key, value] of Object.entries(supplied)) {
-    const property = properties[key];
+    // Own properties only: a key such as "__proto__" or "constructor" must
+    // not resolve to an inherited member and pass as a known argument.
+    const property = Object.prototype.hasOwnProperty.call(properties, key) ? properties[key] : undefined;
     if (property === undefined) return `unknown argument "${key}" for ${tool.name}`;
     if (value === null) return `argument "${key}" of ${tool.name} must not be null`;
     const problem = scalarProblem(property, value);
@@ -326,6 +332,7 @@ function scalarProblem(property: McpProperty, value: unknown): string | null {
     if (typeof value !== "string") return "must be a string";
     // eslint-disable-next-line no-control-regex
     if (/[\u0000-\u001f\u007f]/.test(value)) return "must be a single line";
+    if (value.trim() !== value) return "must not have leading or trailing spaces";
     if (property.minLength !== undefined && value.length < property.minLength) return `must be at least ${property.minLength} characters`;
     if (property.maxLength !== undefined && value.length > property.maxLength) return `must be at most ${property.maxLength} characters`;
     // The shape is named in the refusal, so the model can correct the call.

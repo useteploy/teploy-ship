@@ -156,6 +156,20 @@ test("tools/call params are a name and arguments, and nothing else", () => {
     assert.deepEqual(callParams(params), { ok: false, message: "invalid params: arguments must be an object" }, JSON.stringify(params));
   }
   assert.deepEqual(callParams({ name: "ship_run_status", tool_name: "x" }), { ok: false, message: 'invalid params: unknown field "tool_name" in tools/call params' });
+  // The protocol's reserved _meta, which Claude Code sends on every call, is accepted and ignored.
+  assert.deepEqual(callParams({ name: "ship_run_status", arguments: { run_id: "run-a" }, _meta: { progressToken: 1, "claudecode/toolUseId": "x" } }), { ok: true, value: { name: "ship_run_status", args: { run_id: "run-a" } } });
+});
+
+test("an argument named after an Object.prototype member is unknown, and a padded or blank string is refused", () => {
+  const status = MCP_TOOLS.find((tool) => tool.name === "ship_run_status")!;
+  const list = MCP_TOOLS.find((tool) => tool.name === "ship_runs_list")!;
+  for (const key of ["__proto__", "constructor", "toString", "hasOwnProperty", "valueOf"]) {
+    const args = JSON.parse(`{"run_id":"run-a",${JSON.stringify(key)}:{"x":1}}`) as Record<string, unknown>;
+    assert.equal(validateToolArguments(status, args), `unknown argument "${key}" for ship_run_status`, key);
+  }
+  assert.equal(validateToolArguments(list, { repo: "   " }), 'argument "repo" of ship_runs_list must not have leading or trailing spaces');
+  assert.equal(validateToolArguments(status, { run_id: " run-a" }), 'argument "run_id" of ship_run_status must not have leading or trailing spaces');
+  assert.equal(validateToolArguments(list, { repo: "acme/api" }), null);
 });
 
 // ── The tools ───────────────────────────────────────────────────────────
