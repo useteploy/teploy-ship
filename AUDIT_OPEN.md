@@ -45,15 +45,11 @@ the log that should not be.
 
 **Open, with reasons:**
 
-- **No live MCP client has connected yet.** The smoke drives the wire shape
-  a Streamable-HTTP client sends — JSON-RPC with a static `Authorization`
-  header, `Accept: application/json, text/event-stream`,
-  `MCP-Protocol-Version` — by hand, and proves the server's side of
-  initialize → notifications/initialized → tools/list → tools/call. It is
-  not a particular client's implementation of that shape. Owed: one
-  `claude mcp add --transport http … --header "Authorization: Bearer …"`
-  against a live instance with `SHIP_MCP_SERVER=on`, then `claude mcp list`
-  showing `teploy-ship: connected` and one call of each tool.
+- **Claude Code verified list and status.** The live-client check in
+  [PR #181](https://github.com/useteploy/teploy-ship/pull/181) led to a
+  compatibility fix for the MCP `_meta` field. The lead rechecked listing
+  and status after the fix. The built-server HTTP smoke covers run results.
+  A real-client call of `ship_run_result` is still due.
 - **Content redaction is best-effort, and `ship_run_result` puts it one
   call away from an agent.** The owner's accepted residual from lane 1.3a,
   unchanged; the caveat is now on the tool's own description and in the
@@ -73,10 +69,9 @@ the log that should not be.
   a client that will actually do it. The token's last-used stamp is
   throttled to one write a minute; the audit is not throttled, by design (a
   served read is a recorded read).
-- **The Nucleus and PostgreSQL stores were not exercised against a live
-  engine by this lane either.** The handler adds nothing store-specific: it
-  verifies through `ApiTokenStore.verify` and reads through the run-read
-  services, both already covered by 1.3a's engine check.
+- **PostgreSQL 17 passed the scoped-token check** in
+  [PR #180](https://github.com/useteploy/teploy-ship/pull/180). Deployed-store
+  verification and live Nucleus coverage remain open.
 - **Tool results are JSON in a text block; no `structuredContent`.** Every
   client reads the text form, and the views have optional fields a schema
   would only restate loosely. Revisit if a client wants typed results.
@@ -154,21 +149,14 @@ test asserting the fixed behaviour:
   Smallest fix: the same exact-value scrub of the web process's own secrets
   in `runData`, for everyone; larger: the full `contentJson` redaction for
   people too.
-- **The Nucleus and PostgreSQL stores have not been run against a live engine
-  by this lane, before or after the fix.** They are tested
-  (`src/api-tokens.test.ts`, `src/read-audit.test.ts`) through the real
-  `NucleusPgwire` over a stand-in. The independent review did run them
-  against a real PostgreSQL and that run surfaced the NULL `revoked_at`
-  defect above — the one thing a stand-in had not reproduced. The fix is
-  tested over the stand-in, now NULL-aware, and
-  `scripts/check-scoped-tokens-pg.mjs` carries the reviewer's engine tests
-  (boot migration, both stores end to end, the behind-shape rebuild, a
-  concurrent revoke) as a hand-run check. It has not been executed: no
-  engine was available on this machine, and how the other engine tests
-  fared on the reviewer's is the reviewer's to report, not recorded here.
-  Owed: run it once against an isolated PostgreSQL, then the first deploy to
-  the production store (confirm both migrations enter the ledger, mint and
-  revoke a token, read one audit row back).
+- **Isolated PostgreSQL 17 verification passed.**
+  [PR #180](https://github.com/useteploy/teploy-ship/pull/180) records
+  `scripts/check-scoped-tokens-pg.mjs` covering boot migrations, token
+  mint and verification, expiry, NULL handling, concurrent revoke,
+  read audit, and rebuilding a store behind the schema. On the deployed
+  store, confirm both migrations enter the ledger, then mint, verify,
+  and revoke a token and read back an audit entry. Live Nucleus coverage
+  remains open.
 - **The read audit has no retention rule.** Every backend appends and nothing
   prunes (`ship_read_audit`, `read-audit.jsonl`); a list of twenty writes
   twenty rows and a content read writes one per run it serves, so a polling
