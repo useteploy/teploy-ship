@@ -426,7 +426,7 @@ test("a scoped read prunes the audit of rows past the window — its own row fir
     // A scoped read under a one-day window: served, its row written, and the
     // two-day-old row gone. The sweep is fire-and-forget; one turn of the
     // event loop lets it land.
-    assert.equal(await auditReads({ runtime: { readAudit: audit }, now: () => now }, token, "status", ["run-new"]), null, "served");
+    assert.equal(await auditReads({ runtime: { loadMeta: async () => null, readAudit: audit }, now: () => now }, token, "status", ["run-new"]), null, "served");
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual((await audit.recent()).map((r) => r.runId), ["run-new"], "the expired row went; the read's own row stays");
   } finally {
@@ -443,9 +443,10 @@ test("a prune that fails costs the read nothing: the row is recorded, the read i
   const recorded: string[] = [];
   const audit = {
     record: async (row: ReadAuditEntry): Promise<void> => { recorded.push(row.runId); },
+    recent: async () => [],
     prune: async (): Promise<number> => { throw new Error("disk full"); },
   };
-  assert.equal(await auditReads({ runtime: { readAudit: audit } }, token, "status", ["run-served"]), null, "not the 503 an unrecordable read gets");
+  assert.equal(await auditReads({ runtime: { loadMeta: async () => null, readAudit: audit } }, token, "status", ["run-served"]), null, "not the 503 an unrecordable read gets");
   assert.deepEqual(recorded, ["run-served"], "the row was written before the sweep was asked for");
   await new Promise((resolve) => setImmediate(resolve));
 });
