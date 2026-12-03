@@ -4,6 +4,22 @@ All notable changes to Teploy Ship are recorded here.
 
 ## [Unreleased]
 
+### Added
+- **Read-audit retention: 90 days, then pruned.** The read audit
+  (`ship_read_audit`; `read-audit.jsonl` on the file store) deletes a row
+  recorded more than `SHIP_READ_AUDIT_RETENTION_DAYS` days ago (default 90;
+  whole days 1-3650; unset, garbage or below 1 is the default, and a longer
+  retention is never clamped down). The prune runs on the web process, where
+  the rows are written — on the first scoped read of a process and then at
+  most once a day, off the request's path, and a failure is one log line that
+  never refuses a read — so a polling client no longer grows it without
+  bound. One `DELETE … WHERE at < cutoff` on Nucleus and PostgreSQL, with an
+  index on `at` built on PostgreSQL; a locked rewrite on the file store,
+  whose `record` now takes the same lock so no append is lost to a prune.
+  Closes the retention item in `AUDIT_OPEN.md`; see `docs/API_TOKENS.md`.
+  Recorded with it, by owner decision (2026-12-02): token scoping to one
+  forge is deferred until Ship runs one repository name on two forges.
+
 ## [0.6.0] - 2026-11-30
 
 ### Added

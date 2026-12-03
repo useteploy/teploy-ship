@@ -1,5 +1,5 @@
 import type { WorkflowEvent } from "@neutron-build/workflow";
-import { costUSD, isAskEvent, isPricedModel, pendingQuestion } from "teploy-ship/runtime";
+import { costUSD, isAskEvent, isPricedModel, pendingQuestion, sweepReadAuditRetention } from "teploy-ship/runtime";
 import type { ReadAuditEntry, ReadView, RunMeta, ScanFinding, ShipRuntime } from "teploy-ship/runtime";
 
 import { mayViewRun, repoOfRun, runRepoOf } from "./run-access.server.js";
@@ -156,6 +156,12 @@ export async function recordReads(
   if (user.token === undefined) return;
   if (runtime.readAudit === undefined) throw new Error("read audit store is not available");
   for (const read of reads) await runtime.readAudit.record({ ...read, tokenId: user.token.id, at });
+  // Retention runs where the rows are written, so growth always triggers it:
+  // after the rows land (a served read is a recorded read, first), off this
+  // path so no read waits on a DELETE, at most once a day per process, and
+  // never able to fail a read — the sweep catches its own errors. The clock
+  // is the one the rows were stamped with.
+  void sweepReadAuditRetention(runtime.readAudit, { now: () => Date.parse(at), log: (line) => console.log(line) });
 }
 
 /** Record that `user` read each of these runs at `view`. A person records nothing. Returns the refusal to answer if a row cannot be written, else null. */

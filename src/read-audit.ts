@@ -3,7 +3,7 @@ import type { FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { NucleusPgwire } from "./nucleus-pgwire.js";
-import { appendLineSync } from "./file-store.js";
+import { appendLineSync, withFileLock, writeTextFile } from "./file-store.js";
 import { stateDir } from "./run-store.js";
 
 /**
@@ -26,9 +26,12 @@ import { stateDir } from "./run-store.js";
  *     token's allowlist does not name) is a 404, and writing an attacker's
  *     guesses into the audit table would be noise, not evidence.
  *
- * Retention is not decided here: every backend appends and nothing prunes.
- * Recorded in AUDIT_OPEN.md, the same open item the takeover screenshots
- * have.
+ * Retention (owner decision 2026-12-02): the trail is kept for
+ * `SHIP_READ_AUDIT_RETENTION_DAYS` days, 90 by default, and then pruned.
+ * Every backend has a `prune(before)`; `sweepReadAuditRetention` decides WHEN
+ * one runs and is called where rows are written (run-read.server.ts), so
+ * growth always triggers it. A prune is maintenance, never a gate: it runs
+ * off the request's path, and its failure is logged and cannot refuse a read.
  */
 
 export type ReadView = "status" | "content";
@@ -47,6 +50,13 @@ export interface ReadAuditStore {
   record(entry: ReadAuditEntry): Promise<void>;
   /** The most recent reads, newest first, at most `limit` (default 100). */
   recent(limit?: number): Promise<ReadAuditEntry[]>;
+  /**
+   * Delete every row recorded strictly BEFORE `before`, and return how many
+   * were removed. A row exactly at `before` is inside the window and stays.
+   * Throws when the store cannot be read or written — a prune that might
+   * have lost rows it should have kept reports that rather than a count.
+   */
+  prune(before: Date): Promise<number>;
 }
 
 /** How many rows `recent()` returns when the caller does not say. */
@@ -71,6 +81,11 @@ const newestFirst = <T extends { at: string }>(rows: T[]): T[] => rows.map((row,
   return a.index - b.index;
 }).map(({ row }) => row);
 
+/** A row is expired strictly before the cutoff; one exactly AT it is still inside the window. Every store's `prune` asks this one question. */
+function isExpired(row: ReadAuditEntry, before: Date): boolean {
+  return Date.parse(row.at) < before.getTime();
+}
+
 // ── In-memory ────────────────────────────────────────────────────────────
 
 export class MemoryReadAuditStore implements ReadAuditStore {
@@ -82,6 +97,13 @@ export class MemoryReadAuditStore implements ReadAuditStore {
 
   async recent(limit?: number): Promise<ReadAuditEntry[]> {
     return newestFirst(this.#rows).slice(0, bound(limit));
+  }
+
+  async prune(before: Date): Promise<number> {
+    const kept = this.#rows.filter((row) => !isExpired(row, before));
+    const dropped = this.#rows.length - kept.length;
+    this.#rows = kept;
+    return dropped;
   }
 }
 
@@ -151,9 +173,15 @@ export class FileReadAuditStore implements ReadAuditStore {
 
   async record(entry: ReadAuditEntry): Promise<void> {
     const line = JSON.stringify(validated(entry));
-    await repairTornTail(this.#file);
-    // appendLineSync fsyncs: a read that was served has a row that survived.
-    await appendLineSync(this.#file, line);
+    // Under the same lock as `prune`: a rewrite (read, filter, rename) and an
+    // append must not interleave, or the rename lands a file without the
+    // appended line — a served read whose row did not survive. File mode is
+    // one process (docs/API_TOKENS.md), so this lock is the whole story.
+    await withFileLock(this.#file, async () => {
+      await repairTornTail(this.#file);
+      // appendLineSync fsyncs: a read that was served has a row that survived.
+      await appendLineSync(this.#file, line);
+    });
   }
 
   async #read(): Promise<ReadAuditEntry[]> {
@@ -171,6 +199,28 @@ export class FileReadAuditStore implements ReadAuditStore {
     const rows = await this.#read();
     const n = bound(limit);
     return n === 0 ? [] : newestFirst(rows).slice(0, n);
+  }
+
+  /**
+   * Read, drop the expired rows, write the rest back atomically (a temp file
+   * in the same directory, fsync, rename — file-store.ts). `#read` throws on
+   * a line that does not parse in the MIDDLE of the file, so a corrupt file
+   * is left exactly as it was: rewriting it would quietly close the hole and
+   * call the result a trail. A torn LAST line is not corruption — `#read`
+   * already drops it — so a prune that writes removes it, as the next append
+   * would have.
+   */
+  async prune(before: Date): Promise<number> {
+    return withFileLock(this.#file, async () => {
+      const rows = await this.#read();
+      const kept = rows.filter((row) => !isExpired(row, before));
+      const dropped = rows.length - kept.length;
+      // Nothing to drop is nothing to write: the file is not touched, and a
+      // torn tail stays for the next append's repair, exactly as before.
+      if (dropped === 0) return 0;
+      await writeTextFile(this.#file, kept.map((row) => `${JSON.stringify(row)}\n`).join(""));
+      return dropped;
+    });
   }
 }
 
@@ -202,12 +252,28 @@ export class NucleusReadAuditStore implements ReadAuditStore {
           at TEXT
         )`,
       )
+      .then(() => this.#index())
       .then(() => undefined)
       .catch((error: unknown) => {
         this.#ready = null;
         throw error;
       });
     return this.#ready;
+  }
+
+  /**
+   * An index on `at`, so the retention DELETE and `recent()`'s ORDER BY find
+   * their rows instead of walking the table — on PostgreSQL, where
+   * `CREATE INDEX IF NOT EXISTS` is the statement that already indexes
+   * ship_stream (nucleus-pgwire.ts). The Nucleus engine's index support is
+   * not probed from here, so that dialect goes without; its DELETE is a scan
+   * bounded by the retention window. Best-effort on purpose: an index is an
+   * optimisation, and a store that cannot build one must still record. A
+   * failure is swallowed (the DELETE still works) and the next boot retries.
+   */
+  async #index(): Promise<void> {
+    if (this.#db.dialect !== "postgres") return;
+    await this.#db.query("CREATE INDEX IF NOT EXISTS idx_ship_read_audit_at ON ship_read_audit (at)").catch(() => undefined);
   }
 
   async record(entry: ReadAuditEntry): Promise<void> {
@@ -231,5 +297,94 @@ export class NucleusReadAuditStore implements ReadAuditStore {
       view: row.view as ReadView,
       at: String(row.at ?? ""),
     }));
+  }
+
+  async prune(before: Date): Promise<number> {
+    await this.#ensure();
+    // The same text-orders-as-time rule `recent()` sorts by: the cutoff is
+    // one ISO parameter, strictly older rows go, and one statement means a
+    // concurrent INSERT is never in its way. The affected-row count is the
+    // answer — there is nothing to count separately.
+    return this.#db.exec("DELETE FROM ship_read_audit WHERE at < $1", [before.toISOString()]);
+  }
+}
+
+// ── Retention ────────────────────────────────────────────────────────────
+
+/** One day, in the unit the clock speaks. */
+const DAY_MS = 86_400_000;
+
+/**
+ * How long "which token read which run" stays answerable, in days:
+ * SHIP_READ_AUDIT_RETENTION_DAYS, clamped to [1, 3650]; unset, garbage or
+ * below the minimum is the default (the same convention as the other day
+ * knobs, SHIP_PR_WATCH_MAX_AGE_DAYS). The minimum is 1 because a retention
+ * of 0 would be "delete everything", which is nobody's idea of a trail; the
+ * ceiling is ten years because clamping an operator's LONGER retention down
+ * would delete rows they expected to keep.
+ */
+export const READ_AUDIT_RETENTION_DAYS_DEFAULT = 90;
+export const READ_AUDIT_RETENTION_DAYS_MIN = 1;
+export const READ_AUDIT_RETENTION_DAYS_MAX = 3650;
+
+export function readAuditRetentionDays(env: NodeJS.ProcessEnv = process.env): number {
+  const n = Number(env.SHIP_READ_AUDIT_RETENTION_DAYS);
+  return Number.isFinite(n) && n >= READ_AUDIT_RETENTION_DAYS_MIN ? Math.min(READ_AUDIT_RETENTION_DAYS_MAX, Math.floor(n)) : READ_AUDIT_RETENTION_DAYS_DEFAULT;
+}
+
+/** The instant a prune deletes before: `now` less the window, whole days. */
+export function readAuditCutoff(now: number, days: number): Date {
+  return new Date(now - days * DAY_MS);
+}
+
+/**
+ * How often a process may prune one store. A days-long window loses nothing
+ * to a day of slack, and one DELETE a day — or one rewrite of a file that
+ * holds at most the window — is what keeps the prune itself bounded.
+ */
+export const READ_AUDIT_PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+/** Per store, per process: the earliest instant the next prune may run. */
+const nextPruneAt = new WeakMap<Pick<ReadAuditStore, "prune">, number>();
+
+export interface ReadAuditRetentionOptions {
+  env?: NodeJS.ProcessEnv;
+  /** The clock the window and the throttle are read from. */
+  now?: () => number;
+  log?: (line: string) => void;
+  /** Tests only: the window between prunes. */
+  intervalMs?: number;
+}
+
+export type ReadAuditRetentionSweep =
+  | { ran: false }
+  | { ran: true; dropped: number }
+  | { ran: true; failed: string };
+
+/**
+ * Prune `store` if a prune is due on it — at most once per
+ * READ_AUDIT_PRUNE_INTERVAL_MS per process, so a polling client cannot turn
+ * every read into a DELETE. The throttle is set BEFORE the attempt, as the
+ * editor-content and screenshot prunes do: a store that cannot be pruned
+ * costs one attempt a day, not one a read. Never throws — the caller runs
+ * this off the request's path, where nothing is listening for a rejection —
+ * and a failure is one log line.
+ */
+export async function sweepReadAuditRetention(store: Pick<ReadAuditStore, "prune">, options: ReadAuditRetentionOptions = {}): Promise<ReadAuditRetentionSweep> {
+  const now = (options.now ?? Date.now)();
+  // A clock that cannot be read is not a prune that is due: moving on would
+  // poison the throttle into "always" and ask for an Invalid Date's cutoff.
+  if (!Number.isFinite(now)) return { ran: false };
+  if (now < (nextPruneAt.get(store) ?? 0)) return { ran: false };
+  nextPruneAt.set(store, now + (options.intervalMs ?? READ_AUDIT_PRUNE_INTERVAL_MS));
+  const days = readAuditRetentionDays(options.env);
+  try {
+    const dropped = await store.prune(readAuditCutoff(now, days));
+    if (dropped > 0) options.log?.(`[read-audit] pruned ${dropped} row(s) older than ${days} day(s)`);
+    return { ran: true, dropped };
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    options.log?.(`[read-audit] prune failed (rows kept; retried in a day): ${reason}`);
+    return { ran: true, failed: reason };
   }
 }

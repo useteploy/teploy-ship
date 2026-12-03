@@ -99,6 +99,19 @@ try {
   for (let i = 1; i < mine.length; i++) assert.ok(mine[i - 1].at >= mine[i].at, 'newest first');
   assert.equal((await audit.recent(1)).length, 1, 'bounded');
   proved.push('read audit (one row per read, newest first, bounded)');
+
+  // 5b. Retention: one DELETE takes the rows older than the cutoff and
+  //     nothing else, and the affected-row count is the answer. (On the
+  //     postgres dialect the first write above also built the index on `at`;
+  //     a store that could not build one still records, by design.)
+  const EXPIRED = `${prefix}-run-expired`;
+  await audit.record({ tokenId: proofIds[0], runId: EXPIRED, view: 'status', at: new Date(NOW.getTime() - 91 * 86_400_000).toISOString() });
+  assert.equal(await audit.prune(new Date(NOW.getTime() - 90 * 86_400_000)), 1, 'exactly the expired row');
+  const afterPrune = (await audit.recent(1000)).filter((row) => proofIds.includes(row.tokenId));
+  assert.equal(afterPrune.length, proofIds.length, 'every row inside the window stays');
+  assert.ok(!afterPrune.some((row) => row.runId === EXPIRED), 'the expired row is gone');
+  assert.equal(await audit.prune(new Date(NOW.getTime() - 90 * 86_400_000)), 0, 'nothing left to drop is a plain zero');
+  proved.push('read audit retention (one DELETE, the expired row only, the count)');
   await runtime.close();
   runtime = undefined;
 

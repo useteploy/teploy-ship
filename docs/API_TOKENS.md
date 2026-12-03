@@ -176,6 +176,14 @@ Forgejo are the same slug, so a token for `acme/api` reads runs on both. This
 is how Ship identifies repositories everywhere (the runs list, project
 records, reviewer rules); a token scoped to one forge is not available.
 
+**Deferred by owner decision (2026-12-02).** A forge-qualified repository
+scope — `github.com/acme/api` and `forgejo.example/acme/api` as two different
+grants — waits until Ship actually runs one repository name on two forges,
+because it needs project identity in the grant and that is a shape change
+across every store. Until then, an operator whose forges share an
+`owner/repo` name should not mint a token for that name, or should accept
+that it reads both.
+
 ## The read audit
 
 Every run whose content a token is served is recorded before it is served:
@@ -194,8 +202,32 @@ independent review found a child's result serving its parent's content with a
 row for the child only.) A route that serves the requested run alone, `/live`
 and `/findings`, records that run alone.
 
-The audit has **no retention rule yet**: it grows with reads, and nothing
-prunes it.
+The audit is kept for **90 days**, then pruned. A row recorded more than
+`SHIP_READ_AUDIT_RETENTION_DAYS` days ago is deleted (default 90, whole days
+from 1 to 3650; unset, garbage or below 1 is the default — a longer retention
+is never clamped down, since that would delete rows an operator meant to
+keep). A row exactly at the window's edge stays.
+
+The prune runs on the web process, where the rows are written: on the first
+scoped read of a process, and then at most once a day, so a polling client
+grows the audit for at most a day before a read trims it. It runs after the
+read's own rows are written and off the request's path — no read waits on it
+— and a prune that fails is one log line and never a refused read.
+
+- **Nucleus and PostgreSQL:** one `DELETE … WHERE at < cutoff`, whose
+  affected-row count is the answer. On PostgreSQL the store also builds an
+  index on `at` on its first write, best-effort, so the delete and
+  `recent()` find their rows instead of walking the table. The Nucleus
+  engine's index support is not probed, so there the delete is a scan of a
+  table the window has already bounded.
+- **The file store:** a rewrite of `read-audit.jsonl` under the same lock as
+  the appends (temp file, fsync, rename), so no append is lost to it. A file
+  with a line that does not parse in the middle is refused, never rewritten
+  around the hole; a torn last line goes with the rewrite, as the next append
+  would have taken it.
+
+A deployment whose tokens stop reading keeps its last rows until the next
+read: that is bounded, not growing.
 
 ## A token's read causes no write
 
@@ -286,7 +318,10 @@ first time a new process starts; on a fresh or current store they only enter
 the ledger. Should one ever rebuild a table, the rebuilt table is empty and
 the old rows are kept aside (`ship_api_tokens_011`): a token stops
 authenticating rather than authenticating with fields read back as NULL, and
-an admin re-mints what they need.
+an admin re-mints what they need. On PostgreSQL the read audit also carries
+an index on `at` (`idx_ship_read_audit_at`), built by the store on its first
+write and best-effort: a store that cannot build it still records, and
+tries again on its next boot.
 
 The file store is for one web process: its read-modify-write is serialised by
 a lock inside the process, so two web processes on one state directory can
@@ -343,7 +378,8 @@ SHIP_ISOLATED_CHECK=1 NUCLEUS_URL=postgres://ship@127.0.0.1:5432/postgres \
 
 It runs the boot migration, the token store end to end (including a row whose
 `revoked_at` is NULL, which the stand-in could not reproduce), concurrent
-revoke and verify, and the read audit.
+revoke and verify, and the read audit with its retention prune (one DELETE
+takes the expired row and nothing else).
 
 What those do not prove: the preview server is the built bundle rather than
 the published image, and the engine check has not been run against the
@@ -358,4 +394,6 @@ production store.
 - A CLI command to mint or revoke a token. The Settings page and `/api/tokens`
   are the two entry points.
 - Repository scoping for people. A signed-in viewer still reads every run.
-- Token scoping to one forge (see above), and write capabilities of any kind.
+- Token scoping to one forge — deferred by owner decision (2026-12-02) until
+  multi-forge is needed; see [Repository matching](#repository-matching) —
+  and write capabilities of any kind.

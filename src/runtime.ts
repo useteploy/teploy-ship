@@ -302,8 +302,20 @@ export {
   tokenAllowsRepo,
   tokenMay,
 } from "./api-tokens.js";
-export type { ReadAuditEntry, ReadAuditStore, ReadView } from "./read-audit.js";
-export { FileReadAuditStore, MemoryReadAuditStore, NucleusReadAuditStore, READ_AUDIT_DEFAULT_LIMIT } from "./read-audit.js";
+export type { ReadAuditEntry, ReadAuditStore, ReadAuditRetentionOptions, ReadAuditRetentionSweep, ReadView } from "./read-audit.js";
+export {
+  FileReadAuditStore,
+  MemoryReadAuditStore,
+  NucleusReadAuditStore,
+  READ_AUDIT_DEFAULT_LIMIT,
+  READ_AUDIT_PRUNE_INTERVAL_MS,
+  READ_AUDIT_RETENTION_DAYS_DEFAULT,
+  READ_AUDIT_RETENTION_DAYS_MAX,
+  READ_AUDIT_RETENTION_DAYS_MIN,
+  readAuditCutoff,
+  readAuditRetentionDays,
+  sweepReadAuditRetention,
+} from "./read-audit.js";
 export { BOOTSTRAP_ADMIN_CLAIM_KEY, bootstrapAdmin } from "./bootstrap-admin.js";
 export type { BootstrapAdminResult, BootstrapAdminOutcome, BootstrapRuntime } from "./bootstrap-admin.js";
 export type { Actor, ActorKind } from "./actor.js";

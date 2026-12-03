@@ -1,5 +1,77 @@
 # Open audit items
 
+## 2026-12-02 — Read-audit retention (90 days) built; forge-qualified repository scopes deferred
+
+Two owner decisions (2026-12-02) on the lane 1.3a items below, each recorded
+where it was open.
+
+- **The read audit has a retention rule: 90 days, pruned.** Built on branch
+  `feat/read-audit-retention`. Every `ReadAuditStore` has a
+  `prune(before)` that answers with the number of rows it removed: one
+  `DELETE … WHERE at < $1` on Nucleus and PostgreSQL (the affected-row count
+  is the answer), a locked rewrite of `read-audit.jsonl` on the file store.
+  `sweepReadAuditRetention` (src/read-audit.ts) decides WHEN, and is called
+  from `recordReads` (run-read.server.ts) — the one choke point every scoped
+  read passes — so growth always triggers it: at most once a day per web
+  process, after the read's own rows land, off the request's path, and a
+  failure is one log line that can never refuse a read. The window is
+  `SHIP_READ_AUDIT_RETENTION_DAYS` (default 90, whole days 1-3650; unset,
+  garbage or below 1 is the default — a longer retention is never clamped
+  down, since that would delete rows an operator meant to keep).
+- **Forge-qualified repository scopes are deferred** until Ship runs one
+  `owner/repo` name on two forges. A token for `acme/api` still reads runs
+  on both the GitHub and the Forgejo repository of that name; a token bound
+  to one forge needs project identity in the grant, a shape change across
+  every store. `docs/API_TOKENS.md` says so (Repository matching, Not in
+  this release).
+
+**Design decisions an operator should know:**
+
+- **Why a sweep on append and not a worker timer** (the fleet reap's shape):
+  the audit is the web process's table. A worker-side prune is one statement
+  on Nucleus/PostgreSQL but a read-rewrite-rename on the file store, which
+  could land a file written before a concurrent web append — a served read
+  whose row did not survive. The cost is that a deployment whose tokens stop
+  reading keeps its last rows until the next read: bounded, not growing.
+- **`record` on the file store now takes the file lock it shares with
+  `prune`.** Pinned by a race test in `src/read-audit.test.ts` (20 rounds of
+  a rewriting prune against ten appends): without the lock it loses appends
+  on every run; with it, all 200 rows survive.
+- **An index on `at` on PostgreSQL only** (`idx_ship_read_audit_at`, built on
+  the store's first write, best-effort: a store that cannot build it still
+  records and retries on its next boot). The Nucleus engine's index support
+  is not probed from here, and an unverified `CREATE INDEX` on that dialect
+  must never stand between a read and its row — so that dialect goes
+  without, and its DELETE is a scan of a table the window has bounded.
+
+**Verified:** `pnpm run lint`, `npx tsc --noEmit`, `pnpm test` (root: 3096
+runtime + 274 scripts pass; 21 in `src/read-audit.test.ts`, 8 new. The 2
+failures are the `SHIP-02: http.proxy` controls in `git-hardened.test.ts`,
+which fail identically on pristine `main` on this machine — its git does not
+route the unhardened push through the rigged proxy — and touch nothing
+here), `cd web && pnpm test` (434; 2 new in `run-read.test.ts`: a scoped read
+prunes under a one-day window while a person's read never reaches the sweep;
+a failing prune costs the read nothing) and `cd web && pnpm run build`;
+`scripts/smoke-scoped-tokens.mjs` and `scripts/smoke-inbound-mcp.mjs` against
+the built server (every audit row intact after the first-read sweep); `node
+scripts/flag-reference.mjs --check` (the new key has a row, from DEPLOY.md),
+`node scripts/claim-ledger.mjs --check` and `node
+scripts/audit-deployment.mjs`.
+
+**Open, with reasons:**
+
+- **The engine check of the prune is owed.** `scripts/check-scoped-tokens-pg.mjs`
+  gained a retention step (one DELETE takes the expired row and nothing
+  else; the count; a second prune is a plain zero) and has not been run
+  against an engine from this branch. After deploy: confirm the index exists
+  (`\d ship_read_audit`) and that `[read-audit] pruned N row(s)` appears in
+  the web log on the first day.
+- **The first prune after deploy deletes the backlog in one statement.** The
+  table has grown since 2026-11-30 only, so it is small; a deployment that
+  pointed a polling client at it for longer should expect one larger DELETE.
+- **A Nucleus-dialect index** needs a live probe of `CREATE INDEX` on that
+  engine before the store issues one.
+
 ## 2026-11-30 — Inbound MCP server (lane 1.3b): what is proven, and what is left open
 
 An agent can now read runs through `POST /api/mcp` with a scoped API
@@ -68,7 +140,9 @@ the log that should not be.
   one row per run per poll — the retention item in the 1.3a entry below, with
   a client that will actually do it. The token's last-used stamp is
   throttled to one write a minute; the audit is not throttled, by design (a
-  served read is a recorded read).
+  served read is a recorded read). **Bounded 2026-12-02:** the audit is
+  pruned to `SHIP_READ_AUDIT_RETENTION_DAYS` (90 by default) — see the
+  retention entry above.
 - **PostgreSQL 17 passed the scoped-token check** in
   [PR #180](https://github.com/useteploy/teploy-ship/pull/180). Deployed-store
   verification and live Nucleus coverage remain open.
@@ -157,12 +231,12 @@ test asserting the fixed behaviour:
   store, confirm both migrations enter the ledger, then mint, verify,
   and revoke a token and read back an audit entry. Live Nucleus coverage
   remains open.
-- **The read audit has no retention rule.** Every backend appends and nothing
-  prunes (`ship_read_audit`, `read-audit.jsonl`); a list of twenty writes
+- **The read audit had no retention rule — CLOSED 2026-12-02** (the entry
+  above): 90 days by default, `SHIP_READ_AUDIT_RETENTION_DAYS`, pruned where
+  the rows are written. As it stood: every backend appended and nothing
+  pruned (`ship_read_audit`, `read-audit.jsonl`); a list of twenty writes
   twenty rows and a content read writes one per run it serves, so a polling
   client grows it steadily. Same family as the takeover screenshots below.
-  Needs a retention window and a prune, decided with the question of how
-  long an operator wants "which token read which run" answerable.
 - **The file token store is single-process only.** Its read-modify-write is
   serialised by a lock inside the process (`file-store.ts`), so two web
   processes on one state directory can lose each other's change — the same
@@ -179,10 +253,12 @@ test asserting the fixed behaviour:
   re-redacts the first word of the label the exact-value pass writes, so
   `TOKEN=<an env secret>` comes out as `TOKEN=[redacted] SHIP_LIVE_WEB_TOKEN]`.
   The value is gone either way.
-- **The repository slug carries no forge.** `owner/repo` is how Ship
-  identifies a repository everywhere, so a token for `acme/api` reads runs
-  on both the GitHub and the Forgejo repository of that name. A token bound
-  to one forge would need project identity in the grant.
+- **The repository slug carries no forge — DEFERRED by owner decision
+  2026-12-02** until multi-forge is needed (the entry above).
+  `owner/repo` is how Ship identifies a repository everywhere, so a token
+  for `acme/api` reads runs on both the GitHub and the Forgejo repository of
+  that name. A token bound to one forge would need project identity in the
+  grant.
 - **`/api/runs` looks through the 500 most recent runs, from metadata.**
   `listMeta` has no repository filter, so a token whose repositories are
   rare in the history may get fewer than `limit` rows while older runs
