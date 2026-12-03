@@ -401,6 +401,55 @@ test("a list whose audit rows cannot all be written is refused whole", async () 
   assert.ok(!(await response.text()).includes("acme"), "no run is listed");
 });
 
+// ── Read audit retention ─────────────────────────────────────────────────
+
+test("a scoped read prunes the audit of rows past the window — its own row first, the sweep off the read's path; a person's read never reaches it", async () => {
+  const { MemoryReadAuditStore } = await import("teploy-ship/runtime");
+  const { auditReads, recordReads } = await import("./run-read.server.js");
+  const { currentUser } = await import("./session.server.js");
+  const token = (await currentUser(as("status", "/api/runs")))!;
+  const person = (await currentUser(as("viewer", "/api/runs")))!;
+  assert.ok(token.token !== undefined && person.token === undefined);
+
+  const saved = process.env.SHIP_READ_AUDIT_RETENTION_DAYS;
+  process.env.SHIP_READ_AUDIT_RETENTION_DAYS = "1";
+  try {
+    const audit = new MemoryReadAuditStore();
+    const now = Date.now();
+    const twoDaysAgo = new Date(now - 2 * 86_400_000).toISOString();
+    await audit.record({ tokenId: token.token.id, runId: "run-old", view: "status", at: twoDaysAgo });
+
+    // A person's read records nothing and prunes nothing: the old row is still there.
+    await recordReads({ readAudit: audit }, person, [{ runId: "run-person", view: "status" }], new Date(now).toISOString());
+    assert.deepEqual((await audit.recent()).map((r) => r.runId), ["run-old"]);
+
+    // A scoped read under a one-day window: served, its row written, and the
+    // two-day-old row gone. The sweep is fire-and-forget; one turn of the
+    // event loop lets it land.
+    assert.equal(await auditReads({ runtime: { readAudit: audit }, now: () => now }, token, "status", ["run-new"]), null, "served");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual((await audit.recent()).map((r) => r.runId), ["run-new"], "the expired row went; the read's own row stays");
+  } finally {
+    if (saved === undefined) delete process.env.SHIP_READ_AUDIT_RETENTION_DAYS;
+    else process.env.SHIP_READ_AUDIT_RETENTION_DAYS = saved;
+  }
+});
+
+test("a prune that fails costs the read nothing: the row is recorded, the read is served, and nothing is left unhandled", async () => {
+  const { auditReads } = await import("./run-read.server.js");
+  const { currentUser } = await import("./session.server.js");
+  const token = (await currentUser(as("status", "/api/runs")))!;
+  assert.ok(token.token !== undefined);
+  const recorded: string[] = [];
+  const audit = {
+    record: async (row: ReadAuditEntry): Promise<void> => { recorded.push(row.runId); },
+    prune: async (): Promise<number> => { throw new Error("disk full"); },
+  };
+  assert.equal(await auditReads({ runtime: { readAudit: audit } }, token, "status", ["run-served"]), null, "not the 503 an unrecordable read gets");
+  assert.deepEqual(recorded, ["run-served"], "the row was written before the sweep was asked for");
+  await new Promise((resolve) => setImmediate(resolve));
+});
+
 // ── scrubDeep ────────────────────────────────────────────────────────────
 
 test("scrubDeep rewrites every string at any depth, bounds it, and leaves other values alone", () => {

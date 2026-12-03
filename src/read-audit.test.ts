@@ -9,6 +9,13 @@ import {
   MemoryReadAuditStore,
   NucleusReadAuditStore,
   READ_AUDIT_COLUMNS,
+  READ_AUDIT_PRUNE_INTERVAL_MS,
+  READ_AUDIT_RETENTION_DAYS_DEFAULT,
+  READ_AUDIT_RETENTION_DAYS_MAX,
+  READ_AUDIT_RETENTION_DAYS_MIN,
+  readAuditCutoff,
+  readAuditRetentionDays,
+  sweepReadAuditRetention,
 } from "./read-audit.js";
 import type { ReadAuditEntry, ReadAuditStore } from "./read-audit.js";
 import { NucleusPgwire } from "./nucleus-pgwire.js";
@@ -17,6 +24,8 @@ import { fileRuntime, nucleusRuntime } from "./runtime.js";
 
 const T0 = Date.parse("2026-11-30T12:00:00.000Z");
 const at = (offsetMs: number): string => new Date(T0 + offsetMs).toISOString();
+/** One day; the retention window is counted in these. */
+const DAY = 86_400_000;
 
 function entry(overrides: Partial<ReadAuditEntry> = {}): ReadAuditEntry {
   return { tokenId: "a1b2c3d4e5f60718", runId: "run-1", view: "status", at: at(0), ...overrides };
@@ -122,12 +131,14 @@ test("a malformed line in the MIDDLE of the file store is refused, not skipped �
  * Nucleus's semantics (unknown table raises; unknown column in an UPDATE
  * assignment raises; a SELECT projection of an unknown column reads as NULL),
  * wrapped in the REAL NucleusPgwire. Same verified semantics as the fakes in
- * connect-requests.test.ts and migrations.test.ts.
+ * connect-requests.test.ts and migrations.test.ts. `calls` keeps each
+ * statement with its parameters, so a test can pin what a DELETE was given.
  */
-function nucleusPool(options: { existing?: { cols: string[]; rows: Record<string, unknown>[] } } = {}) {
+function nucleusPool(options: { existing?: { cols: string[]; rows: Record<string, unknown>[] }; dialect?: "nucleus" | "postgres"; indexFails?: boolean } = {}) {
   const tables = new Map<string, { cols: string[]; rows: Record<string, unknown>[] }>();
   if (options.existing !== undefined) tables.set("ship_read_audit", options.existing);
   const sql: string[] = [];
+  const calls: Array<{ sql: string; params: unknown[] }> = [];
 
   const table = (name: string) => {
     const found = tables.get(name);
@@ -138,12 +149,19 @@ function nucleusPool(options: { existing?: { cols: string[]; rows: Record<string
   const run = (text: string, params: unknown[]): QueryResultLike => {
     const statement = text.replace(/\s+/g, " ").trim();
     sql.push(statement);
+    calls.push({ sql: statement, params });
 
     const create = /^CREATE TABLE IF NOT EXISTS (\w+) \((.+)\)$/i.exec(statement);
     if (create !== null) {
       if (!tables.has(create[1]!)) {
         tables.set(create[1]!, { cols: [...create[2]!.matchAll(/(\w+) TEXT/g)].map((m) => m[1]!), rows: [] });
       }
+      return { rows: [], rowCount: null };
+    }
+
+    const index = /^CREATE INDEX IF NOT EXISTS (\w+) ON (\w+) \((\w+)\)$/i.exec(statement);
+    if (index !== null) {
+      if (options.indexFails === true) throw new Error("permission denied for schema public");
       return { rows: [], rowCount: null };
     }
 
@@ -156,6 +174,19 @@ function nucleusPool(options: { existing?: { cols: string[]; rows: Record<string
       }
       t.rows.push(Object.fromEntries(cols.map((c, i) => [c, params[i]])));
       return { rows: [], rowCount: 1 };
+    }
+
+    // ISO instants sort chronologically as text, so the cutoff compares as a
+    // string exactly as the engine compares the TEXT column.
+    const deleteBefore = /^DELETE FROM (\w+) WHERE (\w+) < \$1$/i.exec(statement);
+    if (deleteBefore !== null) {
+      const t = table(deleteBefore[1]!);
+      const column = deleteBefore[2]!;
+      const cutoff = String(params[0]);
+      const kept = t.rows.filter((r) => !(String(r[column] ?? "") < cutoff));
+      const dropped = t.rows.length - kept.length;
+      t.rows = kept;
+      return { rows: [], rowCount: dropped };
     }
 
     const select = /^SELECT ([\w, ]+|\*) FROM (\w+)(?: ORDER BY (\w+) (ASC|DESC))?(?: LIMIT (\d+))?$/i.exec(statement);
@@ -193,10 +224,11 @@ function nucleusPool(options: { existing?: { cols: string[]; rows: Record<string
   };
   return {
     pool,
-    store: new NucleusReadAuditStore(new NucleusPgwire("postgres://fake", "read-audit-test", { pool })),
+    store: new NucleusReadAuditStore(new NucleusPgwire("postgres://fake", "read-audit-test", { pool, dialect: options.dialect })),
     rows: () => tables.get("ship_read_audit")?.rows ?? [],
     cols: () => tables.get("ship_read_audit")?.cols ?? [],
     sql,
+    calls,
   };
 }
 
@@ -262,4 +294,157 @@ test("every built-in runtime carries the read audit store", async () => {
   } finally {
     await nucleus.close();
   }
+});
+
+// ── Retention ────────────────────────────────────────────────────────────
+
+test("prune removes the rows recorded before the cutoff and nothing else: a 90-day window keeps the boundary row", async () => {
+  for (const { name, store } of await stores()) {
+    const rows = [
+      entry({ runId: "run-91d", at: at(-91 * DAY) }),
+      entry({ runId: "run-90d", at: at(-90 * DAY) }),
+      entry({ runId: "run-89d", at: at(-89 * DAY) }),
+      entry({ runId: "run-now", at: at(0) }),
+    ];
+    for (const row of rows) await store.record(row);
+    const dropped = await store.prune(new Date(T0 - 90 * DAY));
+    assert.equal(dropped, 1, `${name}: one row was past the window`);
+    assert.deepEqual(await store.recent(), [rows[3], rows[2], rows[1]], `${name}: the boundary row and everything newer stay, newest first`);
+    assert.equal(await store.prune(new Date(T0 - 90 * DAY)), 0, `${name}: a second prune over the same window finds nothing`);
+  }
+});
+
+test("the file store leaves a file with nothing to drop exactly as it was, and a corrupt one is refused — never rewritten around the hole", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ship-read-audit-"));
+  const store = new FileReadAuditStore(dir);
+  const file = join(dir, "read-audit.jsonl");
+  await store.record(entry({ runId: "run-a" }));
+  await store.record(entry({ runId: "run-b", at: at(1000) }));
+  const before = await readFile(file, "utf8");
+  assert.equal(await store.prune(new Date(T0 - 90 * DAY)), 0, "nothing past the window");
+  assert.equal(await readFile(file, "utf8"), before, "not a byte was rewritten");
+
+  // Someone edited the file: a broken line with a whole record after it.
+  const lines = before.split("\n");
+  await writeFile(file, [lines[0], "{not json", ...lines.slice(1)].join("\n"));
+  const corrupt = await readFile(file, "utf8");
+  await assert.rejects(store.prune(new Date(T0 + 365 * DAY)), /corrupt at line 2/);
+  assert.equal(await readFile(file, "utf8"), corrupt, "the corrupt file is left as it was found");
+});
+
+test("the file store: a prune that writes also clears a torn tail, and loses no row to an append racing it", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ship-read-audit-"));
+  const store = new FileReadAuditStore(dir);
+  const file = join(dir, "read-audit.jsonl");
+  await store.record(entry({ runId: "run-old", at: at(-91 * DAY) }));
+  await store.record(entry({ runId: "run-b", at: at(1000) }));
+  // A process killed mid-append leaves a partial final line.
+  await appendFile(file, '{"tokenId":"TORN-FRAGMENT');
+  assert.equal(await store.prune(new Date(T0 - 90 * DAY)), 1);
+  assert.deepEqual((await store.recent()).map((r) => r.runId), ["run-b"]);
+  const raw = await readFile(file, "utf8");
+  assert.ok(!raw.includes("TORN-FRAGMENT"), "the fragment went with the rewrite, as the next append would have taken it");
+  assert.equal(raw.split("\n").filter((l) => l !== "").length, 1, "one whole line, newline-terminated");
+
+  // Appends and a rewriting prune started together: every row survives,
+  // because both run under one lock. Without it the rewrite's rename could
+  // land a file written before one of the appends (opened on the old inode,
+  // written after the rename). Each round seeds an expired row so the prune
+  // really rewrites, then races ten appends against it.
+  const racing = new FileReadAuditStore(await mkdtemp(join(tmpdir(), "ship-read-audit-")));
+  for (let round = 0; round < 20; round++) {
+    await racing.record(entry({ runId: `run-expired-${round}`, at: at(-91 * DAY) }));
+    const writes: Promise<unknown>[] = [racing.prune(new Date(T0 - 90 * DAY))];
+    for (let i = 0; i < 10; i++) writes.push(racing.record(entry({ runId: `run-${round}-${i}`, at: at(i) })));
+    await Promise.all(writes);
+  }
+  const kept = (await racing.recent(1_000)).map((r) => r.runId);
+  assert.equal(kept.length, 200, "every append survived every rewrite");
+  assert.equal(new Set(kept).size, 200, "and none was duplicated");
+  assert.ok(!kept.some((id) => id.startsWith("run-expired-")), "while every expired row went");
+});
+
+test("the Nucleus store prunes with ONE DELETE, the cutoff as its only parameter, and answers with the affected-row count", async () => {
+  const nucleus = nucleusPool();
+  await nucleus.store.record(entry({ runId: "run-old", at: at(-91 * DAY) }));
+  await nucleus.store.record(entry({ runId: "run-90d", at: at(-90 * DAY) }));
+  await nucleus.store.record(entry({ runId: "run-now", at: at(0) }));
+  const cutoff = new Date(T0 - 90 * DAY);
+  assert.equal(await nucleus.store.prune(cutoff), 1, "the count is the statement's own");
+  assert.deepEqual(nucleus.rows().map((r) => r.run_id), ["run-90d", "run-now"], "strictly older rows go; the boundary row stays");
+  const deletes = nucleus.calls.filter((c) => /^DELETE FROM ship_read_audit/.test(c.sql));
+  assert.deepEqual(deletes, [{ sql: "DELETE FROM ship_read_audit WHERE at < $1", params: [cutoff.toISOString()] }]);
+  assert.equal(await nucleus.store.prune(cutoff), 0, "nothing left to drop is a plain zero, not an error");
+});
+
+test("on PostgreSQL the store indexes `at` once per process; the Nucleus dialect is left alone; and a store that cannot build the index still records", async () => {
+  const postgres = nucleusPool({ dialect: "postgres" });
+  await postgres.store.record(entry());
+  await postgres.store.record(entry({ runId: "run-2" }));
+  await postgres.store.recent(5);
+  assert.equal(postgres.sql.filter((s) => s === "CREATE INDEX IF NOT EXISTS idx_ship_read_audit_at ON ship_read_audit (at)").length, 1, "once, however many reads follow");
+
+  const nucleus = nucleusPool();
+  await nucleus.store.record(entry());
+  assert.ok(!nucleus.sql.some((s) => /^CREATE INDEX/i.test(s)), "no index statement on a dialect whose index support is unproven");
+
+  const refused = nucleusPool({ dialect: "postgres", indexFails: true });
+  await refused.store.record(entry({ runId: "still-recorded" }));
+  assert.deepEqual(refused.rows().map((r) => r.run_id), ["still-recorded"], "a missing index is an optimisation lost, never a row");
+});
+
+test("SHIP_READ_AUDIT_RETENTION_DAYS: 90 unless set, whole days, 1 at the least and 3650 at the most; anything else is the default", () => {
+  assert.equal(readAuditRetentionDays({}), READ_AUDIT_RETENTION_DAYS_DEFAULT);
+  assert.equal(READ_AUDIT_RETENTION_DAYS_DEFAULT, 90);
+  assert.equal(readAuditRetentionDays({ SHIP_READ_AUDIT_RETENTION_DAYS: "" }), 90, "empty is unset");
+  assert.equal(readAuditRetentionDays({ SHIP_READ_AUDIT_RETENTION_DAYS: "30" }), 30);
+  assert.equal(readAuditRetentionDays({ SHIP_READ_AUDIT_RETENTION_DAYS: "1" }), READ_AUDIT_RETENTION_DAYS_MIN);
+  assert.equal(readAuditRetentionDays({ SHIP_READ_AUDIT_RETENTION_DAYS: "3650" }), READ_AUDIT_RETENTION_DAYS_MAX);
+  assert.equal(readAuditRetentionDays({ SHIP_READ_AUDIT_RETENTION_DAYS: "99999" }), 3650, "above the ceiling clamps down to it");
+  assert.equal(readAuditRetentionDays({ SHIP_READ_AUDIT_RETENTION_DAYS: "2.9" }), 2, "whole days");
+  assert.equal(readAuditRetentionDays({ SHIP_READ_AUDIT_RETENTION_DAYS: "0" }), 90, "zero would mean 'keep nothing'; it is the default, not that");
+  assert.equal(readAuditRetentionDays({ SHIP_READ_AUDIT_RETENTION_DAYS: "-5" }), 90);
+  assert.equal(readAuditRetentionDays({ SHIP_READ_AUDIT_RETENTION_DAYS: "abc" }), 90);
+  assert.equal(readAuditRetentionDays({ SHIP_READ_AUDIT_RETENTION_DAYS: "Infinity" }), 90);
+  assert.equal(readAuditCutoff(T0, 90).toISOString(), at(-90 * DAY), "the cutoff is now less the window");
+});
+
+test("the sweep prunes when due, reports the count, and stays quiet for a day; a failing prune is one log line, never a thrown error, and the day still stands", async () => {
+  const lines: string[] = [];
+  const store = new MemoryReadAuditStore();
+  await store.record(entry({ runId: "run-old", at: at(-91 * DAY) }));
+  await store.record(entry({ runId: "run-new", at: at(0) }));
+  const sweep = (now: number) => sweepReadAuditRetention(store, { now: () => now, log: (l) => lines.push(l) });
+
+  assert.deepEqual(await sweep(T0), { ran: true, dropped: 1 }, "due on the first read of the process");
+  assert.deepEqual(await store.recent(), [entry({ runId: "run-new" })]);
+  assert.deepEqual(await sweep(T0 + 60_000), { ran: false }, "a minute later, inside the day, nothing runs");
+  assert.equal(await sweep(T0 + READ_AUDIT_PRUNE_INTERVAL_MS - 1).then((r) => r.ran), false, "nor one millisecond early");
+  assert.deepEqual(await sweep(T0 + READ_AUDIT_PRUNE_INTERVAL_MS), { ran: true, dropped: 0 }, "a day later it runs again and finds nothing");
+  assert.deepEqual(lines, ["[read-audit] pruned 1 row(s) older than 90 day(s)"], "a line for a prune that dropped rows, none for one that dropped nothing");
+
+  const failing = { prune: async (): Promise<number> => { throw new Error("disk full"); } };
+  assert.deepEqual(await sweepReadAuditRetention(failing, { now: () => T0, log: (l) => lines.push(l) }), { ran: true, failed: "disk full" });
+  assert.deepEqual(await sweepReadAuditRetention(failing, { now: () => T0 + 1 }), { ran: false }, "a store that cannot be pruned is not asked again on the next read");
+  assert.equal(lines.at(-1), "[read-audit] prune failed (rows kept; retried in a day): disk full");
+});
+
+test("the window comes from the environment, and the sweep hands the store the cutoff that window implies", async () => {
+  const cutoffs: Date[] = [];
+  const seen = { prune: async (before: Date): Promise<number> => { cutoffs.push(before); return 0; } };
+  for (const [env, days] of [[{}, 90], [{ SHIP_READ_AUDIT_RETENTION_DAYS: "30" }, 30], [{ SHIP_READ_AUDIT_RETENTION_DAYS: "junk" }, 90]] as const) {
+    await sweepReadAuditRetention(seen, { env, now: () => T0, intervalMs: 0 });
+    assert.equal(cutoffs.at(-1)!.toISOString(), at(-days * DAY), JSON.stringify(env));
+  }
+  // The throttle is per store: a second process's store is due on its own first read.
+  const other = { prune: async (): Promise<number> => 0 };
+  assert.equal((await sweepReadAuditRetention(other, { now: () => T0 })).ran, true);
+
+  // A clock that cannot be read is not a prune that is due, and leaves the throttle alone.
+  let asked = 0;
+  const unreadable = { prune: async (): Promise<number> => { asked += 1; return 0; } };
+  assert.deepEqual(await sweepReadAuditRetention(unreadable, { now: () => Number.NaN }), { ran: false });
+  assert.equal(asked, 0, "the store was not asked");
+  assert.equal((await sweepReadAuditRetention(unreadable, { now: () => T0 })).ran, true, "the store is still due on a clock that can be read");
+  assert.equal(asked, 1);
 });
