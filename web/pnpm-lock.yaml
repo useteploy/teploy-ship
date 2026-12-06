@@ -14,19 +14,19 @@ overrides:
   devalue: 5.9.3
   browserslist: 4.28.7
   baseline-browser-mapping: 2.11.0
-  '@neutron-build/core': 0.5.2
-  '@neutron-build/create': 0.1.11
+  '@neutron-build/core': 0.5.6
+  '@neutron-build/create': 0.1.14
 
 importers:
 
   .:
     dependencies:
       '@neutron-build/cli':
-        specifier: 0.5.2
-        version: 0.5.2(@types/node@26.6.4)(esbuild@0.28.1)(hono@4.13.13)(preact@10.25.4)(tsx@4.23.1)(yaml@2.9.0)
+        specifier: 0.5.6
+        version: 0.5.6(@types/node@26.6.4)(esbuild@0.28.1)(hono@4.13.13)(preact@10.25.4)(tsx@4.23.1)(yaml@2.9.0)
       '@neutron-build/core':
-        specifier: 0.5.2
-        version: 0.5.2(hono@4.13.13)(preact@10.25.4)
+        specifier: 0.5.6
+        version: 0.5.6(hono@4.13.13)(preact@10.25.4)
       openid-client:
         specifier: ^6.8.4
         version: 6.8.4
@@ -326,21 +326,21 @@ packages:
   '@mdx-js/mdx@3.1.1':
     resolution: {integrity: sha512-f6ZO2ifpwAQIpzGWaBQT2TXxPv6z3RBzQKpVftEWN78Vl/YweF1uwussDx8ECAXVtr3Rs89fKyG9YlzUs9DyGQ==}
 
-  '@neutron-build/cli@0.5.2':
-    resolution: {integrity: sha512-WT3poo0BWngUh/5H6ZDZOmR3smh5LfodJilEgXN0/vR245pRzLh/pNErck5jaXkDdxTf+a1pc6QM674sEZNjWg==}
+  '@neutron-build/cli@0.5.6':
+    resolution: {integrity: sha512-RsbUZa7+KmzwEHtFd37wHbzjc0a7nwinJFsVVhT0810t+SF4qRzDBaeQEYRlCXimFu6VrHQ1xReFNj9j7W9XTQ==}
     engines: {node: '>=22.12'}
     hasBin: true
     peerDependencies:
-      preact: ^10.25.4
+      preact: ^10.25.4 || ^11.0.0
 
-  '@neutron-build/core@0.5.2':
-    resolution: {integrity: sha512-wgyCfcYgBPWZQ308XWN3/oKHerPHajWRLmm3zqpYulxE+qApOX+OXY8v0VcdRC1Q8Pxfk1ORcEcd/RQM49LoQA==}
+  '@neutron-build/core@0.5.6':
+    resolution: {integrity: sha512-RffjHoZWJ6uioONcojjPi6vIIvZCoofXGilEs5hXS0FhvU99qu6NF796LuDpfs6zRyI9fuN5DlVLniu1WJsfDg==}
     engines: {node: '>=22'}
     peerDependencies:
       hono: '>=4.13.7'
-      preact: ^10.25.4
-      sanitize-html: '>=2.0.0'
-      sharp: '>=0.33.0'
+      preact: ^10.25.4 || ^11.0.0
+      sanitize-html: '>=2.18.0'
+      sharp: '>=0.35.5'
       shiki: '>=1.0.0'
     peerDependenciesMeta:
       sanitize-html:
@@ -350,8 +350,8 @@ packages:
       shiki:
         optional: true
 
-  '@neutron-build/create@0.1.11':
-    resolution: {integrity: sha512-J4hjke3W6eIDXs5ul3EZznqJ2/SCdS4lLhWPYDw3Gn88+9HICsULKmbRnwbsqDsGdu3di+tkKIb1YeSV/0FJZw==}
+  '@neutron-build/create@0.1.14':
+    resolution: {integrity: sha512-qbMTPqlFu3IS/Kqxtju7WzNytAR2NYaJ5fVu+E+A0j3GVf5Qh9lhfbmuOZPKJvuQyEaaeQiLNyc3/IEHERADoQ==}
     engines: {node: '>=22'}
     hasBin: true
 
@@ -1176,8 +1176,8 @@ packages:
     resolution: {integrity: sha512-u82N74LFzG8ca+dD8puPnplTXoGH4fTPpVGuIbt36G3qvNlkvfD0lEAZSxaly3KX8TS/L1A1gsCEmvKmBcVbkQ==}
     engines: {node: ^10 || ^12 || >=14}
 
-  preact-render-to-string@6.7.0:
-    resolution: {integrity: sha512-Z4WR8fmLMRpdYqJ9i7vrlXSsSrxVJydwrkEXHapexfARbWfGb7vGcnvNQnIzN0cXciMVOlz/XLoiMCi9gUsy9Q==}
+  preact-render-to-string@6.8.3:
+    resolution: {integrity: sha512-yg04edGH7f5yfBUV4uyL2brzPB3e26AimLO5WNfUtwoCv8LBJ7Z+dElG8P5v+o8UqMUM6kZhnn4I/HEXNyP0ZQ==}
     peerDependencies:
       preact: '>=10 || >= 11.0.0-0'
 
@@ -1660,12 +1660,12 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  '@neutron-build/cli@0.5.2(@types/node@26.6.4)(esbuild@0.28.1)(hono@4.13.13)(preact@10.25.4)(tsx@4.23.1)(yaml@2.9.0)':
+  '@neutron-build/cli@0.5.6(@types/node@26.6.4)(esbuild@0.28.1)(hono@4.13.13)(preact@10.25.4)(tsx@4.23.1)(yaml@2.9.0)':
     dependencies:
-      '@neutron-build/core': 0.5.2(hono@4.13.13)(preact@10.25.4)
-      '@neutron-build/create': 0.1.11
+      '@neutron-build/core': 0.5.6(hono@4.13.13)(preact@10.25.4)
+      '@neutron-build/create': 0.1.14
       preact: 10.25.4
-      preact-render-to-string: 6.7.0(preact@10.25.4)
+      preact-render-to-string: 6.8.3(preact@10.25.4)
       vite: 8.3.4(@types/node@26.6.4)(esbuild@0.28.1)(tsx@4.23.1)(yaml@2.9.0)
     transitivePeerDependencies:
       - '@types/node'
@@ -1688,7 +1688,7 @@ snapshots:
       - utf-8-validate
       - yaml
 
-  '@neutron-build/core@0.5.2(hono@4.13.13)(preact@10.25.4)':
+  '@neutron-build/core@0.5.6(hono@4.13.13)(preact@10.25.4)':
     dependencies:
       '@babel/parser': 7.29.7
       '@hono/node-server': 2.1.6(hono@4.13.13)
@@ -1702,7 +1702,7 @@ snapshots:
       magic-string: 0.30.21
       marked: 15.0.12
       preact: 10.25.4
-      preact-render-to-string: 6.7.0(preact@10.25.4)
+      preact-render-to-string: 6.8.3(preact@10.25.4)
       ws: 8.23.1
       yaml: 2.9.0
       zod: 4.6.7
@@ -1711,7 +1711,7 @@ snapshots:
       - supports-color
       - utf-8-validate
 
-  '@neutron-build/create@0.1.11': {}
+  '@neutron-build/create@0.1.14': {}
 
   '@oxc-project/types@0.153.0': {}
 
@@ -2626,7 +2626,7 @@ snapshots:
       picocolors: 1.1.1
       source-map-js: 1.2.2
 
-  preact-render-to-string@6.7.0(preact@10.25.4):
+  preact-render-to-string@6.8.3(preact@10.25.4):
     dependencies:
       preact: 10.25.4
 
