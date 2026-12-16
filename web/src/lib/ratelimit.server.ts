@@ -21,6 +21,18 @@
  *                    from anywhere logs the whole instance out, which is a
  *                    self-inflicted outage. Delay plus the concurrency ceiling
  *                    carry it instead.
+ *   the process    — one bucket of FAILURES, delay only (audit 2026-12, S-7).
+ *                    The master token signs in under ANY username, so a guess
+ *                    at it never accumulates in one per-username bucket: a new
+ *                    name per attempt kept every bucket under its limit. Only
+ *                    failures are counted, so an instance nobody is attacking
+ *                    is never slowed, whatever its sign-in volume.
+ *
+ * Two rules about resetting (same audit): a SUCCESS clears a bucket only when
+ * the key identifies the caller — a trustworthy client address, or the
+ * username just proven. The shared unidentified-client bucket is nobody's to
+ * clear: anyone holding one valid account could otherwise reset the count an
+ * attacker was running up.
  *
  * In-process rather than in Nucleus on purpose: this has to keep working when
  * the database is the thing under strain.
@@ -51,6 +63,14 @@ export const loginLimits: RateLimitConfig = {
   lockoutMs: 5 * 60_000,
   maxConcurrent: 4,
 };
+
+/**
+ * Failures, process-wide. Twenty before the delay starts: a team mistyping
+ * after a password change is not an attack, a thousand guesses at the master
+ * token are.
+ */
+export const loginFailureLimits: RateLimitConfig = { ...loginLimits, limit: 20 };
+export const LOGIN_FAILURES_KEY = "login:failures";
 
 export interface RateLimitResult {
   allowed: boolean;
@@ -90,8 +110,7 @@ export function checkRateLimit(
     // Over the limit but not lockable: slow it down instead. Capped, so a
     // flood cannot pin requests open and exhaust connections either.
     buckets.set(key, bucket);
-    const over = bucket.hits.length - config.limit;
-    return { allowed: true, delayMs: Math.min(250 * 2 ** Math.min(over, 5), 5000) };
+    return { allowed: true, delayMs: delayFor(bucket.hits.length - config.limit) };
   }
   delete bucket.lockedUntil;
   buckets.set(key, bucket);
@@ -102,6 +121,23 @@ export function checkRateLimit(
     }
   }
   return { allowed: true };
+}
+
+/** Over the limit but not lockable: the delay the `over`-th excess attempt pays. Capped, so a flood cannot pin requests open either. */
+function delayFor(over: number): number {
+  return Math.min(250 * 2 ** Math.min(over, 5), 5000);
+}
+
+/**
+ * The delay the NEXT attempt on `key` would pay, without recording an attempt.
+ *
+ * For a bucket only FAILURES are recorded in (loginFailureLimits): the attempt
+ * about to run must feel the delay those failures earned, but must not count
+ * as one of them before it has failed.
+ */
+export function pendingDelay(key: string, now = Date.now(), config: RateLimitConfig = loginLimits): number {
+  const hits = (buckets.get(key)?.hits ?? []).filter((t) => now - t < config.windowMs).length;
+  return hits > config.limit ? delayFor(hits - config.limit) : 0;
 }
 
 /** A successful login clears the key, so a legitimate user is never punished for typos. */
