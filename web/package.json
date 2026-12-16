@@ -7,7 +7,7 @@
     "dev": "neutron-ts dev",
     "build": "neutron-ts build && node -e \"require('node:fs').rmSync('dist/index.html')\"",
     "preview": "neutron-ts preview",
-    "test": "node --import tsx --test \"src/**/*.test.ts\""
+    "test": "node --import tsx --import ./test/setup.mjs --test \"src/**/*.test.ts\""
   },
   "dependencies": {
     "@neutron-build/cli": "0.5.6",
