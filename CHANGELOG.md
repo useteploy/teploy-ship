@@ -20,6 +20,53 @@ All notable changes to Teploy Ship are recorded here.
   Recorded with it, by owner decision (2026-12-02): token scoping to one
   forge is deferred until Ship runs one repository name on two forges.
 
+### Security
+From the December 2026 security audit; `AUDIT_OPEN.md` (2026-12-15) has each
+item, its test, and what is still open.
+- **Dashboard sessions are revocable.** The `ship_session` cookie now names a
+  server-side session (`ship_web_sessions`; `web-sessions.json` on the file
+  store, holding only a SHA-256 of the id) that every request checks. Sign
+  out ends the session on the server; changing a password ends every other
+  session of the account; an admin reset or a removed account ends all of
+  them; Account → "Sign out everywhere else" ends the identity's other
+  sessions. A session idles out after 3 days and ends 7 days after sign-in
+  however active, instead of sliding for ever in 30-day steps. Sessions
+  minted before this are refused once: everyone signs in again after the
+  upgrade.
+- **The session signing key is never derived from `SHIP_WEB_TOKEN`.** With
+  `SHIP_SESSION_SECRET` unset, `teploy-ship web` generates a random key on
+  first boot and keeps it as `session-secret` (0600) in the state directory.
+  A set `SHIP_SESSION_SECRET` must be at least 32 characters, and the web
+  process refuses a `SHIP_WEB_TOKEN` under 16.
+- **`POST /login` is origin-checked** like every other mutation, a
+  process-wide bucket of failed sign-ins (delay only, never a lockout) bounds
+  guesses at the master token, and a successful sign-in no longer resets the
+  bucket every unidentified client shares.
+- **GitHub, Forgejo and Observe webhooks are deduplicated on their signed
+  bytes** as well as the unsigned delivery id, so a captured delivery under
+  a fresh id is not processed twice.
+- **`SHIP_GIT_TOKEN_ORIGIN`** binds the single `SHIP_GIT_TOKEN` to one forge.
+  Unset, behaviour is unchanged.
+- **No sudo in the sandbox images**, and the root-owned system directories
+  come first on `PATH`; an image build fails if the run user could write
+  anything ahead of `/usr/bin`, if sudo is present, or if `git` is not
+  `/usr/bin/git`. A suite that needs root opts in with `--sandbox-user root`.
+- **Preview commands run with an allowlisted environment.** `teploy preview
+  deploy/destroy/rollback` and the stale-checkout sweep no longer inherit the
+  worker's forge tokens, model keys or database URL. The executor secret
+  filter also catches `SHIP_GIT_TOKENS`, `PGPASSWORD`, webhook URLs and any
+  URL that carries userinfo.
+
+### Changed
+- **The dashboard is not published on every interface by default.**
+  `install.sh` binds 7460 to the Tailscale address when `--host` is one and to
+  loopback otherwise (`--bind` overrides); `teploy.example.yml` ships
+  `bind: 127.0.0.1`. DEPLOY.md, "Dashboard exposure", documents
+  `tailscale serve` for HTTPS and the reboot caveat of a Tailscale bind.
+- hono 4.13.13 → 4.13.27 (`>=4.13.16 <5`: hono 5 is published), and the
+  `css-what` and `semver` advisories in the web build; both the pnpm lock and
+  the npm lock the image installs move.
+
 ## [0.6.0] - 2026-11-30
 
 ### Added
