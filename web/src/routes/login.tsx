@@ -1,6 +1,6 @@
 import { authenticate, requestIsSecure, sameOrigin, sessionSetCookie, currentUser } from "../lib/session.server.js";
 import { oidcEnabled, oidcLabel, trustProxy } from "../lib/oidc.server.js";
-import { checkRateLimit, clearRateLimit, clientKey, delay, loginFailureLimits, loginLimits, LOGIN_FAILURES_KEY, pendingDelay, withVerifySlot } from "../lib/ratelimit.server.js";
+import { checkRateLimit, clearRateLimit, clientKey, delay, loginFailureLimits, loginLimits, LOGIN_FAILURES_KEY, pendingDelay, userKey, withVerifySlot } from "../lib/ratelimit.server.js";
 import { safeNextPath } from "../lib/connect.server.js";
 
 export const config = { mode: "app" };
@@ -61,7 +61,7 @@ export async function action({ request }: { request: Request }): Promise<Respons
   if (!byClient.allowed) {
     return { error: `Too many attempts. Try again in ${byClient.retryAfterSeconds ?? 300} seconds.` };
   }
-  const byUser = checkRateLimit(`user:${username.toLowerCase()}`, Date.now(), loginLimits, false);
+  const byUser = checkRateLimit(userKey(username), Date.now(), loginLimits, false);
   const byFailures = pendingDelay(LOGIN_FAILURES_KEY, Date.now(), loginFailureLimits);
   const wait = Math.max(byClient.delayMs ?? 0, byUser.delayMs ?? 0, byFailures);
   if (wait > 0) await delay(wait);
@@ -79,7 +79,7 @@ export async function action({ request }: { request: Request }): Promise<Respons
   // be an identity, and the username just proven. The shared unidentified
   // bucket is nobody's to reset.
   if (client.lockable) clearRateLimit(client.key);
-  clearRateLimit(`user:${username.toLowerCase()}`);
+  clearRateLimit(userKey(username));
   // The same trusted-proxy ladder OIDC uses. Reading X-Forwarded-Proto
   // unconditionally let a caller choose the scheme and strip Secure from a
   // privileged cookie on an HTTPS deployment.

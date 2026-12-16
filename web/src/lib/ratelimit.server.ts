@@ -38,6 +38,8 @@
  * the database is the thing under strain.
  */
 
+import { createHash } from "node:crypto";
+
 interface Bucket {
   /**
    * Attempt timestamps within the window, oldest first, and never more than
@@ -56,6 +58,48 @@ interface Bucket {
 }
 
 const buckets = new Map<string, Bucket>();
+
+/**
+ * The map's ceiling (review of the 2026-12 audit fixes). Each attempt can
+ * name a new key — one username per guess — so a sweep of only EMPTY buckets
+ * (the old rule) freed nothing during a flood. Past SWEEP_AT, buckets whose
+ * newest hit has left the window and that hold no lock are dropped; past
+ * MAX_BUCKETS, the least recently touched unlocked buckets go too.
+ */
+export const SWEEP_AT = 10_000;
+export const MAX_BUCKETS = 20_000;
+
+/** Insert as most recently touched: Map keeps insertion order, so the oldest entries are the least recently used. */
+function touch(key: string, bucket: Bucket): void {
+  buckets.delete(key);
+  buckets.set(key, bucket);
+}
+
+let lastSweep = 0;
+
+function sweep(now: number, windowMs: number): void {
+  if (buckets.size <= SWEEP_AT) return;
+  // The full pass at most ten times a window; the ceiling below is cheap (it stops at the first eviction it needs).
+  if (now - lastSweep >= windowMs / 10) {
+    lastSweep = now;
+    for (const [k, b] of buckets) {
+      const locked = (b.lockedUntil ?? 0) > now;
+      const newest = b.hits[b.hits.length - 1];
+      if (!locked && (newest === undefined || now - newest >= windowMs)) buckets.delete(k);
+    }
+  }
+  if (buckets.size <= MAX_BUCKETS) return;
+  for (const [k, b] of buckets) {
+    if (buckets.size <= MAX_BUCKETS) break;
+    if ((b.lockedUntil ?? 0) > now) continue;
+    buckets.delete(k);
+  }
+}
+
+/** The username bucket's key: hashed, so its length is fixed whatever was typed. */
+export function userKey(username: string): string {
+  return `user:${createHash("sha256").update(username.toLowerCase()).digest("hex").slice(0, 32)}`;
+}
 
 export interface RateLimitConfig {
   /** Attempts allowed per window, per key. */
@@ -116,22 +160,18 @@ export function checkRateLimit(
     if (lockable) {
       bucket.lockedUntil = now + config.lockoutMs;
       bucket.hits = [];
-      buckets.set(key, bucket);
+      touch(key, bucket);
       return { allowed: false, retryAfterSeconds: Math.ceil(config.lockoutMs / 1000) };
     }
     // Over the limit but not lockable: slow it down instead. Capped, so a
     // flood cannot pin requests open and exhaust connections either.
-    buckets.set(key, bucket);
+    touch(key, bucket);
+    sweep(now, config.windowMs);
     return { allowed: true, delayMs: delayFor(bucket.hits.length - config.limit) };
   }
   delete bucket.lockedUntil;
-  buckets.set(key, bucket);
-  // Opportunistic sweep so the map cannot grow without bound from one-off keys.
-  if (buckets.size > 10_000) {
-    for (const [k, b] of buckets) {
-      if (b.hits.length === 0 && (b.lockedUntil ?? 0) < now) buckets.delete(k);
-    }
-  }
+  touch(key, bucket);
+  sweep(now, config.windowMs);
   return { allowed: true };
 }
 
@@ -165,9 +205,15 @@ export function storedHits(key: string): number {
   return buckets.get(key)?.hits.length ?? 0;
 }
 
+/** Test seam: how many buckets are held. */
+export function bucketCount(): number {
+  return buckets.size;
+}
+
 /** Test seam. */
 export function resetRateLimits(): void {
   buckets.clear();
+  lastSweep = 0;
 }
 
 let inFlight = 0;

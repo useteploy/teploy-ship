@@ -24,7 +24,7 @@ delete process.env.SHIP_TRUST_PROXY;
 
 const login = await import("../routes/login.js");
 const { shipRuntime } = await import("./store.server.js");
-const { LOGIN_FAILURES_KEY, loginFailureLimits, loginLimits, pendingDelay, resetRateLimits } = await import("./ratelimit.server.js");
+const { LOGIN_FAILURES_KEY, loginFailureLimits, loginLimits, pendingDelay, resetRateLimits, storedHits, userKey } = await import("./ratelimit.server.js");
 
 const PASSWORD = "correct horse battery staple";
 await (await shipRuntime()).users.create("ada", PASSWORD, "editor");
@@ -88,7 +88,7 @@ test("S-7: guesses at the master token under a fresh username each time are slow
   // The gap this closes: not one per-username or per-client bucket is over
   // its limit, so before the failure bucket existed nothing slowed this.
   for (let n = 1; n <= loginFailureLimits.limit + 1; n += 1) {
-    assert.equal(pendingDelay(`user:nobody-${n}`, Date.now(), loginLimits), 0);
+    assert.equal(pendingDelay(userKey(`nobody-${n}`), Date.now(), loginLimits), 0);
     assert.equal(pendingDelay(`ip:198.51.100.${n}`, Date.now(), loginLimits), 0);
   }
 
@@ -106,7 +106,7 @@ test("S-7: a successful sign-in clears only the caller's own buckets — never t
   resetRateLimits();
   const ip = { "x-forwarded-for": "203.0.113.9" };
   for (let n = 0; n < 3; n += 1) await fails(signIn("ada", "typo", ip));
-  assert.ok(pendingDelay("user:ada", Date.now(), loginLimits) === 0 && pendingDelay("ip:203.0.113.9", Date.now(), loginLimits) === 0, "control: three attempts are under the limit");
+  assert.ok(pendingDelay(userKey("ada"), Date.now(), loginLimits) === 0 && pendingDelay("ip:203.0.113.9", Date.now(), loginLimits) === 0, "control: three attempts are under the limit");
   const ok = await signIn("ada", PASSWORD, ip);
   assert.ok(ok instanceof Response && ok.status === 302);
 
@@ -118,8 +118,9 @@ test("S-7: a successful sign-in clears only the caller's own buckets — never t
   for (let n = 0; n <= loginLimits.limit; n += 1) await fails(signIn(`nobody-${n}`, "wrong"));
   assert.ok(pendingDelay("ip:unidentified", Date.now(), loginLimits) > 0, "control: the shared bucket is over its limit");
   await fails(signIn("ada", "typo"));
+  assert.equal(storedHits(userKey("ada")), 1, "control: the typo landed in ada's (hashed) bucket");
   const theirs = await signIn("ada", PASSWORD);
   assert.ok(theirs instanceof Response && theirs.status === 302, "not locked out");
-  assert.equal(pendingDelay("user:ada", Date.now(), loginLimits), 0, "the username just proven is cleared");
+  assert.equal(storedHits(userKey("ada")), 0, "the username just proven is cleared");
   assert.ok(pendingDelay("ip:unidentified", Date.now(), loginLimits) > 0, "the shared bucket is nobody's to reset");
 });
