@@ -145,3 +145,32 @@ test("S-3: SHIP_SESSION_SECRET still overrides, and a short one is refused", asy
   const cookie = await issueSession({ user: "token", role: "admin" });
   assert.equal((await verifySession(cookie))?.user, "token");
 });
+
+test("review: an open /events stream closes when its session is revoked", async () => {
+  const events = await import("../routes/events.js");
+  events.eventsStream.recheckMs = 20;
+  const cookie = await issueSession({ user: "token", role: "admin" });
+  const keep = await issueSession({ user: "token", role: "admin" });
+  const open = async (value: string) => {
+    const response = await events.loader({ request: withCookie(value, {}, "/events") });
+    assert.equal(response.status, 200);
+    return response.body!.getReader();
+  };
+  const revoked = await open(cookie);
+  const live = await open(keep);
+  assert.match(new TextDecoder().decode((await revoked.read()).value), /connected/);
+  assert.match(new TextDecoder().decode((await live.read()).value), /connected/);
+
+  await logout.action({ request: post("/logout", cookie, {}) });
+  const ended = await Promise.race([
+    revoked.read().then((r) => r.done),
+    new Promise<string>((resolve) => setTimeout(() => resolve("still open"), 2000)),
+  ]);
+  assert.equal(ended, true, "the revoked session's stream ends");
+  const other = await Promise.race([
+    live.read().then((r) => (r.done ? "closed" : "data")),
+    new Promise<string>((resolve) => setTimeout(() => resolve("open"), 200)),
+  ]);
+  assert.equal(other, "open", "another session's stream is untouched");
+  await live.cancel();
+});
