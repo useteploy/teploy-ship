@@ -4,6 +4,52 @@ All notable changes to Teploy Ship are recorded here.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-16
+
+December 2026 security audit release.
+
+### Upgrade notes
+- `SHIP_WEB_TOKEN` must be at least 16 characters, and the state directory
+  (`/data` in the image) must be writable by the node user, or
+  `SHIP_SESSION_SECRET` (32+ characters) must be set. The state directory now
+  also holds the git staging repositories (`SHIP_GIT_STAGING_DIR` to move them).
+- A host that binds the dashboard to its Tailscale address needs dockerd to
+  start after tailscaled: install `deploy/host/docker-wait-for-tailscale.conf`
+  as a dockerd drop-in before deploying a `teploy.yml` with `bind:`.
+- `SHIP_GIT_TOKEN_ORIGIN` / `SHIP_GIT_TOKENS` only scope where a token may be
+  sent; they no longer add a whole origin to the repo allowlist. List the
+  repositories in `SHIP_REPO_ALLOWLIST`.
+- Preview checkouts (`SHIP_PREVIEW_DIR`) need the operator's own `teploy.yml`
+  (plus the destination overlay when `SHIP_PREVIEW_DESTINATION` is set): a
+  branch's `teploy.*` files are removed before a preview deploys.
+- Git over HTTP follows no redirects; point remotes at their final URL.
+- New settings: `SHIP_GIT_OUTSIDE_SANDBOX` (default on),
+  `SHIP_GIT_BUNDLE_MAX_BYTES` (default 256 MiB), `SHIP_GIT_STAGING_DIR`.
+
+### Security (since the entries below)
+- **The forge token never enters the agent's container (SHIP-02 tier 2).**
+  Credentialed clone, fetch and push run on the worker against a staging
+  repository; objects cross into the workspace as a size-capped git bundle,
+  and the agent's commits leave as a bundle that must name exactly the run's
+  branch before the worker pushes it. `SHIP_GIT_OUTSIDE_SANDBOX=off` restores
+  the old path and logs a warning.
+- **Every worker read of a workspace file is bounded** (edit tool, code index,
+  stack proposal, screenshots, recordings, the critic's file reads, the push
+  bundle): a per-caller byte cap on the bytes actually read, and symlinks,
+  FIFOs and devices refused, so an agent cannot exhaust the worker's memory.
+- **Previews deploy with the operator's teploy config,** never the branch's.
+- **Webhooks** refuse payloads whose own timestamps are older than the replay
+  ledger, and a failed delivery gives its claim back.
+- **Sessions:** an open `/events` stream closes when its session is revoked;
+  the session key is written atomically; `ship_web_sessions.session_hash` is
+  unique (PostgreSQL); login buckets are bounded in size and number, with
+  usernames hashed in the key.
+- **Staging repositories** are created under a cross-process lock, and cached
+  refs expire and are garbage-collected daily.
+- Ship's own `teploy.yml` publishes the dashboard on the tailnet address.
+
+### Earlier in this release
+
 ### Added
 - **Read-audit retention: 90 days, then pruned.** The read audit
   (`ship_read_audit`; `read-audit.jsonl` on the file store) deletes a row
