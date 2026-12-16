@@ -373,10 +373,21 @@ rule does **not** keep the LAN out (2026-12 audit, S-1). Pick one:
    the tailnet only; the address works for every existing client. Caveat:
    Docker refuses to start a container whose bind address does not exist yet,
    so after a reboot where `tailscaled` comes up after `dockerd` the dashboard
-   stays down. Either order the units (`systemctl edit docker.service` →
-   `[Unit] After=tailscaled.service` `Wants=tailscaled.service`) or allow
-   non-local binds (`sysctl -w net.ipv4.ip_nonlocal_bind=1`, persisted in
-   `/etc/sysctl.d/`).
+   stays down. Install the drop-in this repository ships, which orders
+   dockerd after `tailscaled` **and** waits (up to 90 s) for the tailnet
+   address to exist — `After=tailscaled.service` alone is not enough, because
+   tailscaled reports itself started before the address is assigned:
+
+   ```sh
+   install -D -m 0644 deploy/host/docker-wait-for-tailscale.conf \
+     /etc/systemd/system/docker.service.d/10-wait-for-tailscale.conf
+   systemctl daemon-reload
+   ```
+
+   The alternative is to allow non-local binds
+   (`sysctl -w net.ipv4.ip_nonlocal_bind=1`, persisted in `/etc/sysctl.d/`),
+   which lets Docker bind the address before it exists — box-wide, so prefer
+   the drop-in. Ship's own `teploy.yml` uses this shape.
 
 `install.sh` does (2) when `--host` is a Tailscale address and (1)'s
 `bind: 127.0.0.1` otherwise; `--bind` overrides. Verify from a LAN machine
