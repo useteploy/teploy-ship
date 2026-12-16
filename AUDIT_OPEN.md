@@ -97,13 +97,45 @@ same change. Identifiers (S-1 … S-12) are the audit's.
   failure (the file ledger now remembers the whole TTL);
   `http.followRedirects=false`; `/events` closes on revocation.
 
+**Re-review of the branch (2026-12-16) — fixed in code on the same branch.**
+
+- *Hanging test (High, red gate):* the planted `reference-transaction`
+  hook in `src/git-outside.test.ts` re-fired itself through its own
+  `update-ref`; it now acts once, and the test has a 60 s timeout.
+- *Push read-back could exhaust worker memory (Medium):* the bundle was
+  sized in the workspace, then read whole with `getFile`; an agent process
+  could swap it for `/dev/zero` or a huge sparse file in between. The worker
+  now reads it back with `pullBounded` — `dd` + `base64` through exec, 8 MiB
+  per exec with the output capped, straight to disk, stopping past
+  `SHIP_GIT_BUNDLE_MAX_BYTES`, refusing a symlink or anything not a regular
+  file. `getFile` is no longer used by the tier-2 path.
+- *Staging races (Low-Med):* staging creation now runs under the lock,
+  clones into a temp dir and renames into place; the lock is also
+  cross-process (`<dir>.lock`, O_EXCL, holder pid; a dead holder's or a
+  30-minute-old lock is taken over).
+- *Staging growth (Low):* a refused push drops the cached ref it created;
+  cached refs older than 3 days are dropped (times on the worker's clock,
+  not commit dates); `git gc --prune=now` at most daily. The sweep also
+  removes a crashed clone's temp dir or bundle.
+- *Login bucket count (Low):* past 10 000 buckets those whose newest hit has
+  left the window go; past 20 000 the least recently used unlocked ones go
+  (a lock is never evicted); the username key is a fixed-length hash.
+- *Tests and the real state dir (Info):* root and web `pnpm test` preload a
+  throwaway `TEPLOY_SHIP_STATE` (and git staging dir); both suites run clean
+  with `HOME` pointed at an empty directory.
+- *Still open, same class as the push read-back:* other `getFile` callers
+  (`agent.ts` edits, `code-index.ts`, `ladder-steps.ts` screenshots,
+  `durable.ts` artifact reads) still read a whole workspace file into worker
+  memory. Bounding them needs a max-bytes `getFile` in the executor client
+  and the sandbox daemon (Neutron/teploy), or the same exec read-back.
+
 **SHIP-02 tier 2 — credentialed git moved out of the agent's container (fixed in code 2026-12-15, live proof owed).**
 `src/git-outside.ts`, default on (`SHIP_GIT_OUTSIDE_SANDBOX`). Every clone,
 fetch and push that carries the forge credential now runs on the WORKER, in a
 staging repository Ship owns (`SHIP_GIT_STAGING_DIR`, default
 `<state>/git-staging/<sha256(clone URL)>`, 0700), through the same tier-1
 `hardenedGitScript`. Objects cross as git bundles over the executor's
-existing `putFile`/`getFile`:
+existing `putFile` one way and a capped, chunked read through exec the other:
 
 - *fetch / clone / warm reuse / PR head / fork point / base sha:* the worker
   fetches (depth 50) into staging, bundles exactly what the workspace lacks
@@ -116,7 +148,8 @@ existing `putFile`/`getFile`:
   non-empty directory as `git clone` did.
 - *push / rebase force-with-lease:* the workspace (credential-free) bundles
   `<sha> --not <every tip staging holds>`; the worker size-checks it
-  (`SHIP_GIT_BUNDLE_MAX_BYTES`, 256 MiB, before and after `getFile`),
+  (`SHIP_GIT_BUNDLE_MAX_BYTES`, 256 MiB, before and while reading it back
+  with `pullBounded`, never `getFile`),
   `bundle verify`s it, requires it to name exactly the sha the harness read,
   fetches it into staging with `transfer.fsckObjects`, and pushes that sha.
 - No step names changed (`repo-setup`, `repo-push`, `repo-pr`), so the
@@ -135,7 +168,7 @@ What this does NOT close, and what is owed:
 
 - **Live proof owed:** one clone → push → rebase → follow-up through the real
   sandbox daemon on a private Forgejo repository and on GitHub. The daemon's
-  file API was not exercised with multi-MiB binary bundles here; measure the
+  file API (`putFile`) and the exec read-back were not exercised with multi-MiB bundles here; measure the
   real ceiling on a large repository before trusting the 256 MiB default.
 - Behaviour changes: the workspace no longer receives tags (fetches are
   `--no-tags`); a fetch whose new commits' parents lie beyond the
@@ -146,9 +179,10 @@ What this does NOT close, and what is owed:
   naming missing history rather than pushing. A cold run fixes all three.
 - `SHIP_GIT_OUTSIDE_SANDBOX=off` keeps the old in-container path reachable
   (and `SHIP_GIT_CREDENTIAL=argv` with it). Delete both after the live proof.
-- Staging is locked per process only; two worker processes sharing one state
-  directory could race a staging repository's shallow file (one fails and
-  the run retries). The live deployment runs one worker.
+- Staging is locked across processes by a lockfile (2026-12-16 re-review);
+  the lockfile's staleness check reads a pid, so two worker HOSTS sharing one
+  state directory over a network filesystem would rely on the 30-minute age
+  rule alone. The live deployment runs one worker.
 - The worker now runs git over agent-authored objects (a pushed bundle) —
   the trust any forge gives a pusher, less than `teploy build` on the agent's
   branch already gets. The forge-API calls (PR, comments) already ran on the

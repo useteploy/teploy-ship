@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync } from "node:fs";
+import { execSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +9,18 @@ import { test } from "node:test";
 import { LocalExecutor, type AgentExecutor } from "@neutron-build/agents";
 
 import { commitAndPush, recordBaseSha, setupRepo, type RepoRef } from "./git.js";
-import { bundleMaxBytes, gitOutsideSandbox, outsideFetch, outsidePush, stagingRoot, sweepGitStaging } from "./git-outside.js";
+import {
+  CACHE_REF_TTL_MS,
+  GC_INTERVAL_MS,
+  bundleMaxBytes,
+  gitOutsideSandbox,
+  maintainStaging,
+  outsideFetch,
+  outsidePush,
+  pullBounded,
+  stagingRoot,
+  sweepGitStaging,
+} from "./git-outside.js";
 
 /**
  * SHIP-02 tier 2 mechanics: credentialed git on the worker, objects through
@@ -144,17 +156,146 @@ test("tier 2: a push names exactly the sha Ship read — a bundle naming anythin
   await inner.exec("echo a > a.txt && git add -A && git commit -qm a");
   const sha = (await inner.exec("git rev-parse HEAD")).stdout.trim();
   await inner.exec("echo b > b.txt && git add -A && git commit -qm b && git update-ref refs/ship-out/evil HEAD && git bundle create .git/evil.bundle refs/ship-out/evil 2>/dev/null; git update-ref -d refs/ship-out/evil; git reset -q --hard HEAD~1");
-  // The agent swaps the bundle between Ship writing it and Ship reading it.
-  const swapping = {
-    exec: inner.exec.bind(inner),
+  // The agent swaps the bundle between Ship sizing it and Ship reading it.
+  const swapping = swapBeforeRead(inner, "cp .git/evil.bundle \"$f\"");
+  await assert.rejects(outsidePush(swapping, ref, "", { sha, branch: checkout.branch, bases: ["main"] }), (e: Error) => { return /names/.test(e.message); });
+});
+
+/** The staging repository the worker keeps for the forge at `bare`. */
+function stagingFor(bare: string): string {
+  const root = stagingRoot();
+  const name = readdirSync(root).find((n) => /^[0-9a-f]{32}$/.test(n) && existsSync(join(root, n, ".git", "config")) && readFileSync(join(root, n, ".git", "config"), "utf8").includes(bare));
+  assert.ok(name !== undefined, `no staging repository for ${bare}`);
+  return join(root, name);
+}
+
+/**
+ * An executor whose agent replaces the push bundle after Ship sized it and
+ * before Ship reads it back: `swap` runs (with $f the bundle) ahead of the
+ * first read. getFile is a trap: the read-back must never load a whole file.
+ */
+function swapBeforeRead(inner: LocalExecutor, swap: string): AgentExecutor & { reads: number; getFiles: string[] } {
+  let swapped = false;
+  const out = {
+    reads: 0,
+    getFiles: [] as string[],
+    async exec(command: string, options?: Parameters<LocalExecutor["exec"]>[1]) {
+      if (command.includes("dd if=")) {
+        out.reads++;
+        if (!swapped) {
+          swapped = true;
+          await inner.exec(`for f in .git/ship-transfer/*.bundle; do rm -f "$f"; ${swap}; done`);
+        }
+      }
+      return inner.exec(command, options);
+    },
     putFile: inner.putFile.bind(inner),
     destroy: inner.destroy.bind(inner),
-    getFile: async (path: string) => {
-      if (path.endsWith(".bundle")) return inner.getFile(".git/evil.bundle");
+    async getFile(path: string) {
+      out.getFiles.push(path);
       return inner.getFile(path);
     },
-  } as AgentExecutor;
-  await assert.rejects(outsidePush(swapping, ref, "", { sha, branch: checkout.branch, bases: ["main"] }), (e: Error) => { return /names/.test(e.message); });
+  };
+  return out as AgentExecutor & { reads: number; getFiles: string[] };
+}
+
+for (const [label, swap] of [
+  ["a symlink to /dev/zero", 'ln -s /dev/zero "$f"'],
+  ["a FIFO", 'mkfifo "$f"'],
+  ["a 64 GiB sparse file", 'dd if=/dev/null of="$f" bs=1 seek=68719476736 2>/dev/null'],
+] as const) {
+  test(`tier 2: a push bundle swapped after it was sized for ${label} is refused within the cap`, { timeout: 120_000 }, async () => {
+    const { ref } = await forge(`outside-oom-${label.length}`);
+    const inner = new LocalExecutor({ root: await mkdtemp(join(tmpdir(), "outside-oom-work-")), env: { GIT_CONFIG_GLOBAL: "/dev/null" } });
+    const checkout = await setupRepo(inner, { ref, token: "", runId: "run-oom" });
+    await inner.exec("echo a > a.txt && git add -A && git commit -qm a");
+    const sha = (await inner.exec("git rev-parse HEAD")).stdout.trim();
+    const swapping = swapBeforeRead(inner, swap);
+    const was = process.env.SHIP_GIT_BUNDLE_MAX_BYTES;
+    process.env.SHIP_GIT_BUNDLE_MAX_BYTES = "100000";
+    try {
+      await assert.rejects(
+        outsidePush(swapping, ref, "", { sha, branch: checkout.branch, bases: ["main"] }),
+        /not a regular file|too large to publish/,
+      );
+    } finally {
+      if (was === undefined) delete process.env.SHIP_GIT_BUNDLE_MAX_BYTES;
+      else process.env.SHIP_GIT_BUNDLE_MAX_BYTES = was;
+    }
+    assert.deepEqual(swapping.getFiles, [], "the bundle is never read whole with getFile");
+    assert.equal(swapping.reads, 1, "one capped chunk is all the worker reads before refusing");
+    assert.deepEqual(readdirSync(stagingRoot()).filter((n) => n.startsWith(".in-")), [], "no partial bundle is left on the worker");
+  });
+}
+
+test("tier 2: pullBounded reads a file in chunks, whole, and stops one chunk past the cap", async () => {
+  const root = await mkdtemp(join(tmpdir(), "outside-pull-"));
+  const inner = new LocalExecutor({ root });
+  const counted = swapBeforeRead(inner, "true");
+  await inner.exec("head -c 9000000 /dev/urandom > big.bin");
+  const dest = join(await mkdtemp(join(tmpdir(), "outside-pull-dest-")), "out");
+  assert.equal(await pullBounded(counted, "big.bin", 10_000_000, dest), 9_000_000);
+  assert.equal(counted.reads, 2, "8 MiB per exec");
+  assert.ok(readFileSync(dest).equals(readFileSync(join(root, "big.bin"))));
+  await assert.rejects(pullBounded(counted, "big.bin", 1_000_000, `${dest}.2`), /too large/);
+  assert.equal(counted.reads, 3);
+});
+
+test("tier 2: staging creation and use hold a cross-process lock; concurrent first uses clone once", async () => {
+  const { ref, bare } = await forge("outside-lock");
+  const root = stagingRoot();
+  // Two "processes" (the in-process queue cannot serialise them: different module instances share only the disk).
+  const other = (await import(`./git-outside.js?second=${Date.now()}`)) as typeof import("./git-outside.js");
+  const works = await Promise.all([0, 1, 2, 3].map(async (i) => new LocalExecutor({ root: await mkdtemp(join(tmpdir(), `outside-lock-${i}-`)), env: { GIT_CONFIG_GLOBAL: "/dev/null" } })));
+  for (const w of works) await w.exec("git init -q");
+  const shas = await Promise.all(works.map((w, i) => (i % 2 === 0 ? outsideFetch : other.outsideFetch)(w, ref, "", [{ from: "refs/heads/main", to: "refs/remotes/origin/main" }])));
+  assert.equal(new Set(shas.map((s) => s[0])).size, 1);
+  const names = readdirSync(root);
+  assert.deepEqual(names.filter((n) => n.startsWith(".new-")), [], "the temp clone was renamed into place, or removed");
+  assert.deepEqual(names.filter((n) => n.endsWith(".lock")), [], "every lock was released");
+
+  // A lock held by a live process blocks; one whose holder is gone is taken over.
+  const dir = stagingFor(bare);
+  writeFileSync(`${dir}.lock`, `${process.ppid} held\n`);
+  let done = false;
+  const blocked = outsideFetch(works[0]!, ref, "", [{ from: "refs/heads/main", to: "refs/remotes/origin/again" }]).then(() => (done = true));
+  await new Promise((r) => setTimeout(r, 700));
+  assert.equal(done, false, "a live holder's lock is respected");
+  writeFileSync(`${dir}.lock`, "999999999 gone\n");
+  await blocked;
+  assert.equal(done, true, "a dead holder's lock is taken over");
+});
+
+test("tier 2: a refused push leaves no cached ref; old cached refs are dropped and gc prunes their objects", async () => {
+  const { ref, bare } = await forge("outside-grow");
+  const work = new LocalExecutor({ root: await mkdtemp(join(tmpdir(), "outside-grow-work-")), env: { GIT_CONFIG_GLOBAL: "/dev/null" } });
+  const checkout = await setupRepo(work, { ref, token: "", runId: "run-grow" });
+  await work.exec("head -c 4000 /dev/urandom > r.bin && git add -A && git commit -qm refused");
+  const refused = (await work.exec("git rev-parse HEAD")).stdout.trim();
+  // The forge refuses the branch.
+  writeFileSync(join(bare, "hooks", "pre-receive"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  await assert.rejects(outsidePush(work, ref, "", { sha: refused, branch: checkout.branch, bases: ["main"] }), /push/);
+  const dir = stagingFor(bare);
+  const git = (args: string) => execSync(`git ${args}`, { cwd: dir, encoding: "utf8" }).trim();
+  assert.equal(git("for-each-ref refs/ship-cache/" + refused), "", "the refused push's cached ref is gone");
+  assert.ok(!Object.hasOwn(JSON.parse(readFileSync(join(dir, ".git", "ship-cache-times.json"), "utf8")), refused));
+
+  // Accepted pushes stay cached until CACHE_REF_TTL_MS; then maintenance drops them and gc takes the objects.
+  rmSync(join(bare, "hooks", "pre-receive"));
+  await work.exec("echo kept > k.txt && git add -A && git commit -qm kept");
+  const kept = (await work.exec("git rev-parse HEAD")).stdout.trim();
+  await outsidePush(work, ref, "", { sha: kept, branch: checkout.branch, bases: ["main"] });
+  assert.equal(git(`rev-parse refs/ship-cache/${kept}`), kept);
+  const before = git("count-objects -v");
+  const later = Date.now() + CACHE_REF_TTL_MS + 1000;
+  const dropped = await maintainStaging(dir, stagingRoot(), later, true);
+  assert.ok(dropped.includes(`refs/ship-cache/${kept}`), JSON.stringify(dropped));
+  assert.equal(git("for-each-ref refs/ship-cache/"), "");
+  assert.notEqual(git("count-objects -v"), before, "gc ran");
+  assert.equal(execSync(`git cat-file -e ${refused} 2>/dev/null || echo gone`, { cwd: dir, encoding: "utf8" }).trim(), "gone", "the refused push's objects were pruned");
+  // And it runs on its own only once per GC_INTERVAL_MS.
+  assert.deepEqual(await maintainStaging(dir, stagingRoot(), later + 1000), []);
+  assert.ok(GC_INTERVAL_MS <= CACHE_REF_TTL_MS);
 });
 
 test("tier 2: the sweep removes staging repositories unused for a week and keeps the rest", async () => {

@@ -22,7 +22,11 @@
  *          workspace ends up with is checked against the sha the worker
  *          fetched; the worker's sha is what the caller gets back.
  *   push   the workspace (credential-free) bundles `<sha> --not <every tip
- *          the staging holds>`, the worker `getFile`s it (size-capped),
+ *          the staging holds>`, the worker reads it back in bounded chunks
+ *          through exec (never `getFile`, which reads a whole file into
+ *          memory: the agent may swap the bundle for /dev/zero after it was
+ *          sized), stops past SHIP_GIT_BUNDLE_MAX_BYTES, refuses anything but
+ *          a regular file,
  *          verifies it, fetches it into staging with `transfer.fsckObjects`,
  *          checks it holds exactly the sha the harness read, and pushes that
  *          sha from staging.
@@ -35,14 +39,21 @@
  * less than the worker extends today running `teploy build` on the agent's
  * branch. `transfer.fsckObjects` is on for those fetches.
  *
+ * STAGING HYGIENE. One operation at a time per staging repository, across
+ * processes too (an O_EXCL lockfile beside it); a new staging repository is
+ * cloned into a temp dir and renamed into place. Cached refs a failed push
+ * left are dropped at once, every cached ref is dropped after
+ * CACHE_REF_TTL_MS, and `git gc --prune=now` runs at most once per
+ * GC_INTERVAL_MS (staging runs with gc.auto=0 otherwise).
+ *
  * Switch: SHIP_GIT_OUTSIDE_SANDBOX (default on). `off` restores the
  * in-container path (git-hardened.ts) — an escape hatch, not a mode to run.
  */
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, open, readFile, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 
 import type { AgentExecutor } from "@neutron-build/agents";
 
@@ -153,7 +164,54 @@ function failed(what: string, result: Run): Error {
 
 const locks = new Map<string, Promise<unknown>>();
 
-/** One operation at a time per staging repository in this process: shallow and ref updates must not interleave. */
+/** A lock older than this is a crashed holder's, whatever its pid says (every staging step has a 300 s timeout). */
+const LOCK_STALE_MS = 30 * 60 * 1000;
+
+function alive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * The cross-process half of withLock: `<dir>.lock`, created O_EXCL, holding
+ * the holder's pid. A lock whose holder is gone, or that is older than
+ * LOCK_STALE_MS, is taken over.
+ */
+async function fileLock(dir: string): Promise<() => Promise<void>> {
+  const path = `${dir}.lock`;
+  const token = `${process.pid} ${randomUUID()}\n`;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const handle = await open(path, "wx", 0o600);
+      await handle.writeFile(token);
+      await handle.close();
+      return async () => {
+        // Only our own lock: a takeover after we were judged stale is not ours to remove.
+        if ((await readFile(path, "utf8").catch(() => "")) === token) await rm(path, { force: true });
+      };
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    }
+    const [held, info] = await Promise.all([readFile(path, "utf8").catch(() => ""), stat(path).catch(() => undefined)]);
+    if (info === undefined) continue;
+    const pid = Number(held.split(" ")[0]);
+    const stale = Date.now() - info.mtimeMs > LOCK_STALE_MS || (held !== "" && pid !== process.pid && !alive(pid));
+    if (stale) {
+      // Take over by renaming the stale file aside first: of two waiters, only one rename succeeds.
+      const aside = `${path}.stale-${randomUUID()}`;
+      if (await rename(path, aside).then(() => true, () => false)) await rm(aside, { force: true });
+      continue;
+    }
+    await new Promise((r) => setTimeout(r, Math.min(50 * 2 ** Math.min(attempt, 5), 1000)));
+  }
+}
+
+/** One operation at a time per staging repository — in this process and across processes: shallow and ref updates must not interleave. */
 async function withLock<T>(key: string, work: () => Promise<T>): Promise<T> {
   const previous = locks.get(key) ?? Promise.resolve();
   let release!: () => void;
@@ -162,11 +220,81 @@ async function withLock<T>(key: string, work: () => Promise<T>): Promise<T> {
   locks.set(key, chained);
   await previous;
   try {
-    return await work();
+    await mkdir(dirname(key), { recursive: true, mode: 0o700 });
+    const unlock = await fileLock(key);
+    try {
+      return await work();
+    } finally {
+      await unlock();
+    }
   } finally {
     release();
     if (locks.get(key) === chained) locks.delete(key);
   }
+}
+
+/** Every cached ref (refs/ship-cache/<sha>) is dropped this long after it was last written. */
+export const CACHE_REF_TTL_MS = 3 * 24 * 60 * 60 * 1000;
+/** `git gc --prune=now` in a staging repository at most this often. */
+export const GC_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+const CACHE_TIMES = "ship-cache-times.json";
+
+async function cacheTimes(dir: string): Promise<Record<string, number>> {
+  try {
+    const parsed = JSON.parse(await readFile(join(dir, ".git", CACHE_TIMES), "utf8")) as unknown;
+    return parsed !== null && typeof parsed === "object" ? (parsed as Record<string, number>) : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Point refs/ship-cache/<sha> at sha and note when (the worker's clock, not a commit date the agent wrote). Call under the lock. */
+async function cacheRef(dir: string, root: string, sha: string, now = Date.now()): Promise<void> {
+  await stagingGit(dir, root, ["update-ref", `refs/ship-cache/${sha}`, sha]);
+  const times = await cacheTimes(dir);
+  times[sha] = now;
+  await writeFile(join(dir, ".git", CACHE_TIMES), JSON.stringify(times), { mode: 0o600 });
+}
+
+async function dropCacheRef(dir: string, root: string, sha: string): Promise<void> {
+  await stagingGit(dir, root, ["update-ref", "-d", `refs/ship-cache/${sha}`]);
+  const times = await cacheTimes(dir);
+  delete times[sha];
+  await writeFile(join(dir, ".git", CACHE_TIMES), JSON.stringify(times), { mode: 0o600 });
+}
+
+/**
+ * Keep a staging repository from only growing: drop cached refs older than
+ * CACHE_REF_TTL_MS (a ref with no recorded time is adopted as written now),
+ * then `git gc --prune=now` if the last one was GC_INTERVAL_MS ago. Call
+ * under the lock. Returns the refs dropped.
+ */
+export async function maintainStaging(dir: string, root: string, now = Date.now(), force = false): Promise<string[]> {
+  const marker = join(dir, ".git", "ship-last-gc");
+  const last = await stat(marker).then((s) => s.mtimeMs, () => 0);
+  if (!force && now - last < GC_INTERVAL_MS) return [];
+  const listed = await stagingGit(dir, root, ["for-each-ref", "--format=%(refname)", "refs/ship-cache/", "refs/ship-fetch/"]);
+  const times = await cacheTimes(dir);
+  const dropped: string[] = [];
+  for (const ref of listed.stdout.split("\n").map((l) => l.trim()).filter((l) => l !== "")) {
+    const sha = ref.startsWith("refs/ship-cache/") ? ref.slice("refs/ship-cache/".length) : undefined;
+    // refs/ship-fetch/* are a crashed fetch's temporaries: never live outside the lock.
+    if (sha !== undefined && times[sha] === undefined) times[sha] = now;
+    if (sha !== undefined && now - times[sha]! < CACHE_REF_TTL_MS) continue;
+    await stagingGit(dir, root, ["update-ref", "-d", ref]);
+    if (sha !== undefined) delete times[sha];
+    dropped.push(ref);
+  }
+  await writeFile(join(dir, ".git", CACHE_TIMES), JSON.stringify(times), { mode: 0o600 });
+  await stagingGit(dir, root, ["reflog", "expire", "--expire=now", "--all"]);
+  const gc = await stagingGit(dir, root, ["gc", "--prune=now", "--quiet"]);
+  if (gc.code === 0) {
+    await writeFile(marker, "");
+    const at = new Date(now);
+    await utimes(marker, at, at);
+  }
+  return dropped;
 }
 
 /** The staging repository for a remote: created on first use by a depth-1 credentialed clone (which also sets its object format). */
@@ -174,21 +302,31 @@ async function staging(remote: RepoRef, token: string): Promise<{ dir: string; r
   const root = stagingRoot();
   const dir = join(root, createHash("sha256").update(remote.cloneUrl).digest("hex").slice(0, 32));
   await mkdir(join(root, ".home"), { recursive: true, mode: 0o700 });
-  if (!existsSync(join(dir, ".git"))) {
-    await rm(dir, { recursive: true, force: true });
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    const cloned = await stagingCredentialed(dir, root, remote, token, 'ship_git_clone clone --no-checkout --depth 1 "$SHIP_GIT_URL" . 2>&1');
-    if (cloned.code !== 0) {
-      await rm(dir, { recursive: true, force: true });
-      throw failed("clone into the worker's staging repository", cloned);
+  await withLock(dir, async () => {
+    if (!existsSync(join(dir, ".git"))) {
+      // Clone beside it and rename into place: a crash mid-clone leaves a
+      // temp dir (swept), never a half-made staging repository.
+      const fresh = join(root, `.new-${basename(dir)}-${randomUUID()}`);
+      await mkdir(fresh, { recursive: true, mode: 0o700 });
+      try {
+        const cloned = await stagingCredentialed(fresh, root, remote, token, 'ship_git_clone clone --no-checkout --depth 1 "$SHIP_GIT_URL" . 2>&1');
+        if (cloned.code !== 0) throw failed("clone into the worker's staging repository", cloned);
+        for (const [key, value] of [["gc.auto", "0"], ["core.hooksPath", "/dev/null"], ["transfer.fsckObjects", "true"]]) {
+          await stagingGit(fresh, root, ["config", key!, value!]);
+        }
+        await writeFile(join(fresh, ".git", "ship-last-gc"), "");
+        await rm(dir, { recursive: true, force: true });
+        await rename(fresh, dir);
+      } finally {
+        await rm(fresh, { recursive: true, force: true });
+      }
+    } else {
+      await maintainStaging(dir, root);
     }
-    for (const [key, value] of [["gc.auto", "0"], ["core.hooksPath", "/dev/null"], ["transfer.fsckObjects", "true"]]) {
-      await stagingGit(dir, root, ["config", key!, value!]);
-    }
-  }
-  // Last use, for the sweep.
-  const now = new Date();
-  await utimes(dir, now, now).catch(() => undefined);
+    // Last use, for the sweep.
+    const now = new Date();
+    await utimes(dir, now, now).catch(() => undefined);
+  });
   return { dir, root };
 }
 
@@ -206,12 +344,22 @@ export async function sweepGitStaging(olderThanMs = 7 * 24 * 60 * 60 * 1000, now
     return removed;
   }
   for (const name of names) {
-    if (!/^[0-9a-f]{32}$/.test(name)) continue;
     const dir = join(root, name);
     try {
-      if (now - (await stat(dir)).mtimeMs < olderThanMs) continue;
-      await rm(dir, { recursive: true, force: true });
-      removed.push(dir);
+      if (/^\.(?:new-[0-9a-f]{32}-|in-)[0-9a-f-]+(?:\.bundle)?$/.test(name)) {
+        // A crashed clone's temp dir or a crashed push's bundle: an hour is past any live one.
+        if (now - (await stat(dir)).mtimeMs >= 60 * 60 * 1000) {
+          await rm(dir, { recursive: true, force: true });
+          removed.push(dir);
+        }
+        continue;
+      }
+      if (!/^[0-9a-f]{32}$/.test(name)) continue;
+      await withLock(dir, async () => {
+        if (now - (await stat(dir)).mtimeMs < olderThanMs) return;
+        await rm(dir, { recursive: true, force: true });
+        removed.push(dir);
+      });
     } catch {
       // gone already, or not ours to judge
     }
@@ -238,7 +386,7 @@ async function fetchIntoStaging(dir: string, root: string, remote: RepoRef, toke
   const shas = [...result.stdout.matchAll(/^SHA (\S+)$/gm)].map((m) => (SHA.test(m[1]!) ? m[1]! : undefined));
   // Every fetched tip stays referenced (refs/ship-cache/<sha>): it keeps the
   // objects, and it is what a later push bundle may exclude.
-  for (const sha of shas) if (sha !== undefined) await stagingGit(dir, root, ["update-ref", `refs/ship-cache/${sha}`, sha]);
+  for (const sha of shas) if (sha !== undefined) await cacheRef(dir, root, sha);
   for (let i = 0; i < specs.length; i++) await stagingGit(dir, root, ["update-ref", "-d", `refs/ship-fetch/${id}/${i}`]);
   if (!bestEffort) {
     const missing = specs.filter((_, i) => shas[i] === undefined).map((s) => s.from);
@@ -268,6 +416,48 @@ async function stagingHas(dir: string, root: string, shas: string[]): Promise<Se
 // ── the workspace side (credential-free, in the agent's container) ─────────
 
 const TRANSFER_DIR = ".git/ship-transfer";
+
+/** Bounded read-back: 64 KiB blocks, 128 of them (8 MiB) per exec. */
+const PULL_BLOCK = 64 * 1024;
+const PULL_BLOCKS = 128;
+
+/**
+ * Copy `path` from the workspace to the worker file `dest`, refusing past
+ * `max` bytes. Each exec reads at most PULL_BLOCKS blocks with dd and
+ * base64s them, its output capped, so the worker never holds more than one
+ * chunk however the agent swaps the file (/dev/zero, a sparse file, a FIFO);
+ * a symlink or anything not a regular file is refused outright.
+ */
+export async function pullBounded(executor: AgentExecutor, path: string, max: number, dest: string): Promise<number> {
+  const chunkBytes = PULL_BLOCK * PULL_BLOCKS;
+  // base64 of one chunk, with its line breaks, and slack.
+  const outputCap = Math.ceil(chunkBytes / 3) * 4 + Math.ceil(chunkBytes / 57) + 4096;
+  const quoted = shellQuote(path);
+  const handle = await open(dest, "wx", 0o600);
+  let total = 0;
+  try {
+    for (let skip = 0; ; skip += PULL_BLOCKS) {
+      const result = await executor.exec(
+        [
+          `[ -f ${quoted} ] && [ ! -L ${quoted} ] || { echo "ship: ${path.replace(/[^\w./-]/g, "?")} is not a regular file" >&2; exit 3; }`,
+          `dd if=${quoted} bs=${PULL_BLOCK} skip=${skip} count=${PULL_BLOCKS} 2>/dev/null | base64`,
+        ].join("\n"),
+        { timeoutMs: 300_000, maxOutputBytes: outputCap },
+      );
+      if (result.timedOut === true || result.exitCode !== 0) {
+        throw failed("read the work branch bundle back from the workspace", { code: result.timedOut === true ? 124 : result.exitCode, stdout: result.stdout ?? "", stderr: result.stderr ?? "" });
+      }
+      if (result.truncated === true) throw new Error("git step failed: the work branch bundle changed while it was read (a chunk overran its cap)");
+      const chunk = Buffer.from(result.stdout, "base64");
+      total += chunk.byteLength;
+      if (total > max) throw new Error(`repository too large to publish from outside the sandbox (over ${max} bytes read; SHIP_GIT_BUNDLE_MAX_BYTES)`);
+      await handle.write(chunk);
+      if (chunk.byteLength < chunkBytes) return total;
+    }
+  } finally {
+    await handle.close();
+  }
+}
 
 async function wsExec(executor: AgentExecutor, command: string, timeoutMs = 300_000): Promise<Run> {
   const result = await executor.exec(command, { timeoutMs });
@@ -479,17 +669,15 @@ export async function outsidePush(
       await wsExec(executor, `rm -f ${TRANSFER_DIR}/${id}.*`, 60_000);
       throw new Error(`repository too large to publish from outside the sandbox (${announced} bytes > SHIP_GIT_BUNDLE_MAX_BYTES ${max})`);
     }
-    let bytes: Uint8Array;
-    try {
-      bytes = await executor.getFile(bundlePath);
-    } finally {
-      await wsExec(executor, `rm -f ${TRANSFER_DIR}/${id}.*`, 60_000);
-    }
     // The workspace is the agent's: the file read may not be the file sized.
-    if (bytes.byteLength > max) throw new Error(`repository too large to publish from outside the sandbox (${bytes.byteLength} bytes > ${max})`);
+    // Read it back capped, straight to disk; never getFile (whole file in memory).
     const file = join(root, `.in-${id}.bundle`);
-    await writeFile(file, bytes, { mode: 0o600 });
     try {
+      try {
+        await pullBounded(executor, bundlePath, max, file);
+      } finally {
+        await wsExec(executor, `rm -f ${TRANSFER_DIR}/${id}.*`, 60_000);
+      }
       await withLock(dir, async () => {
         const verified = await stagingGit(dir, root, ["bundle", "verify", "-q", file]);
         if (verified.code !== 0) throw failed("verify the work branch bundle (does the workspace hold history the worker never fetched?)", verified);
@@ -501,7 +689,10 @@ export async function outsidePush(
         const fetched = await stagingGit(dir, root, ["-c", "transfer.fsckObjects=true", "fetch", "--no-tags", "--no-write-fetch-head", "-q", file, `+refs/ship-out/${id}:refs/ship-cache/${options.sha}`]);
         if (fetched.code !== 0) throw failed("fetch the work branch bundle into staging", fetched);
         const landed = await stagingGit(dir, root, ["rev-parse", "--verify", "-q", `refs/ship-cache/${options.sha}^{commit}`]);
-        if (landed.stdout.trim() !== options.sha) throw new Error(`git step failed: staging holds ${landed.stdout.trim()} where ${options.sha} was expected`);
+        if (landed.stdout.trim() !== options.sha) {
+          await dropCacheRef(dir, root, options.sha);
+          throw new Error(`git step failed: staging holds ${landed.stdout.trim()} where ${options.sha} was expected`);
+        }
       });
     } finally {
       await rm(file, { force: true });
@@ -509,10 +700,15 @@ export async function outsidePush(
   }
 
   // 3. The push itself: from staging, with the credential, on the worker.
+  //    A push the forge refused leaves nothing cached: the ref (if this push
+  //    made it) goes, and the next gc takes the objects.
   const lease = options.lease !== undefined ? `--force-with-lease=${branch}:${options.lease} ` : "";
+  const cachedBefore = tips.includes(options.sha);
   const pushed = await withLock(dir, async () => {
-    await stagingGit(dir, root, ["update-ref", `refs/ship-cache/${options.sha}`, options.sha]);
-    return stagingCredentialed(dir, root, remote, token, `ship_git push ${lease}"$SHIP_GIT_URL" ${options.sha}:${branch} 2>&1`);
+    await cacheRef(dir, root, options.sha);
+    const result = await stagingCredentialed(dir, root, remote, token, `ship_git push ${lease}"$SHIP_GIT_URL" ${options.sha}:${branch} 2>&1`);
+    if (result.code !== 0 && !cachedBefore) await dropCacheRef(dir, root, options.sha);
+    return result;
   });
   if (pushed.code !== 0) throw failed(`push ${options.sha.slice(0, 12)} to ${branch}`, pushed);
 }
