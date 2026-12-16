@@ -16,9 +16,13 @@ process.env.SHIP_STORE = "file";
 process.env.SHIP_WEB_TOKEN ??= "webhook-signature-tests";
 const SECRET = "webhook-signature-secret";
 process.env.SHIP_WEBHOOK_SECRET = SECRET;
+const OBSERVE_SECRET = "observe-signature-secret";
+process.env.SHIP_OBSERVE_SIGNING_SECRET = OBSERVE_SECRET;
 
 const github = await import("../routes/hooks/github.js");
 const forgejo = await import("../routes/hooks/forgejo.js");
+const observe = await import("../routes/hooks/observe.js");
+const { claimWebhookDelivery, staleDeliveryRefusal, WEBHOOK_MAX_AGE_S } = await import("./webhook.server.js");
 
 const BODY = JSON.stringify({ zen: "signature probe" });
 const HEX = createHmac("sha256", SECRET).update(BODY).digest("hex");
@@ -97,3 +101,102 @@ for (const receiver of RECEIVERS) {
     assert.match(await underNewId.text(), /duplicate delivery/, "the same signed bytes under a fresh id are still the same delivery");
   });
 }
+
+/**
+ * Review of the 2026-12 audit fixes. The replay claims expire after the
+ * delivery ledger's TTL, so a captured body replayed after it was "new" again:
+ * a payload is now refused when its own newest timestamp is older than the
+ * TTL. And a claim is given back when processing fails, so the forge's retry
+ * is processed instead of answered "duplicate".
+ */
+const OLD = new Date(Date.now() - (WEBHOOK_MAX_AGE_S + 3600) * 1000).toISOString();
+const FRESH = new Date().toISOString();
+
+for (const receiver of RECEIVERS.slice(0, 2)) {
+  test(`${receiver.name}: a signed payload older than the replay ledger's memory is refused`, async () => {
+    const send = (body: string, id: string) =>
+      receiver.route.action({
+        request: new Request(`https://ship.test/hooks/${receiver.name}`, {
+          method: "POST",
+          body,
+          headers: {
+            "content-type": "application/json",
+            ...receiver.event,
+            [receiver.header]: `${receiver.prefix}${createHmac("sha256", SECRET).update(body).digest("hex")}`,
+            [receiver.delivery]: id,
+          },
+        }),
+      });
+    const stale = JSON.stringify({ action: "created", issue: { number: 1, updated_at: OLD }, comment: { id: 9, created_at: OLD, body: "replayed" }, repository: { full_name: "o/r" } });
+    const refused = await send(stale, `stale-${receiver.name}`);
+    assert.equal(refused.status, 401);
+    assert.match(await refused.text(), /stale/);
+    // The same shape with a fresh timestamp is processed (not refused as stale).
+    const fresh = JSON.stringify({ action: "created", issue: { number: 1, updated_at: FRESH }, repository: { full_name: "o/r" }, n: receiver.name });
+    const ok = await send(fresh, `fresh-${receiver.name}`);
+    assert.doesNotMatch(await ok.text(), /stale/);
+    // A refused stale payload did not consume a claim: nothing was processed.
+    assert.notEqual((await send(stale, `stale-${receiver.name}-again`)).status, 200);
+  });
+}
+
+test("observe: a payload whose own fire time is older than the TTL is refused, even freshly signed", async () => {
+  const body = JSON.stringify({ alert_id: "a-old", rule_name: "r", timestamp: OLD });
+  const ts = String(Math.floor(Date.now() / 1000));
+  const sig = `sha256=${createHmac("sha256", OBSERVE_SECRET).update(`${ts}.${body}`).digest("hex")}`;
+  const response = await observe.action({
+    request: new Request("https://ship.test/hooks/observe", {
+      method: "POST",
+      body,
+      headers: { "content-type": "application/json", "x-observe-timestamp": ts, "x-observe-signature": sig, "x-observe-delivery": "od-stale" },
+    }),
+  });
+  assert.equal(response.status, 401);
+  assert.match(await response.text(), /stale/);
+});
+
+test("observe: SHIP_OBSERVE_MAX_SKEW_S cannot widen the signed-timestamp window past the ledger's memory", async () => {
+  process.env.SHIP_OBSERVE_MAX_SKEW_S = String(WEBHOOK_MAX_AGE_S * 10);
+  try {
+    const body = JSON.stringify({ alert_id: "a-skew", rule_name: "r" });
+    const ts = String(Math.floor(Date.now() / 1000) - WEBHOOK_MAX_AGE_S - 3600);
+    const sig = `sha256=${createHmac("sha256", OBSERVE_SECRET).update(`${ts}.${body}`).digest("hex")}`;
+    const response = await observe.action({
+      request: new Request("https://ship.test/hooks/observe", {
+        method: "POST",
+        body,
+        headers: { "content-type": "application/json", "x-observe-timestamp": ts, "x-observe-signature": sig },
+      }),
+    });
+    assert.equal(response.status, 401);
+    assert.match(await response.text(), /freshness window/);
+  } finally {
+    delete process.env.SHIP_OBSERVE_MAX_SKEW_S;
+  }
+});
+
+test("staleDeliveryRefusal: newest of the payload's own timestamps decides; none means no opinion", () => {
+  assert.equal(staleDeliveryRefusal(JSON.stringify({ issue: { updated_at: FRESH }, comment: { created_at: OLD } }), "x"), null, "a fresh comment on an old issue");
+  assert.notEqual(staleDeliveryRefusal(JSON.stringify({ commits: [{ timestamp: OLD }], repository: { pushed_at: Math.floor(Date.parse(OLD) / 1000) } }), "x"), null);
+  assert.equal(staleDeliveryRefusal(JSON.stringify({ zen: "ping", hook: { created_at: OLD } }), "x"), null, "a ping's hook dates are not the delivery's");
+  assert.equal(staleDeliveryRefusal("not json", "x"), null);
+});
+
+test("a claim is given back when processing throws or answers 5xx, and kept on a 4xx or success", async () => {
+  const body = (n: string) => JSON.stringify({ claim: n });
+  const thrown = await claimWebhookDelivery("claimtest", body("throw"), "id-throw");
+  assert.ok(thrown);
+  await assert.rejects(() => thrown.settle(async () => { throw new Error("store down"); }), /store down/);
+  assert.ok(await claimWebhookDelivery("claimtest", body("throw"), "id-throw"), "the retry is processed, not a duplicate");
+
+  const failed = await claimWebhookDelivery("claimtest", body("500"), "id-500");
+  assert.equal((await failed!.settle(async () => new Response("", { status: 503 }))).status, 503);
+  assert.ok(await claimWebhookDelivery("claimtest", body("500"), "id-500"));
+
+  for (const status of [200, 403]) {
+    const kept = await claimWebhookDelivery("claimtest", body(String(status)), `id-${status}`);
+    await kept!.settle(async () => new Response("", { status }));
+    assert.equal(await claimWebhookDelivery("claimtest", body(String(status)), `id-${status}`), null, `${status} keeps the claim`);
+    assert.equal(await claimWebhookDelivery("claimtest", body(String(status)), `other-${status}`), null, "by its bytes too");
+  }
+});

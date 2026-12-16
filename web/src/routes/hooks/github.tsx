@@ -6,7 +6,7 @@ import {
   shipAuthored,
 } from "../../lib/ship.server.js";
 
-import { BodyTooLarge, claimDelivery, claimDeliveryByBody, firstHeader, json, parseJson, proposeFromWebhook, readCappedBody, shadowBuiltin } from "../../lib/webhook.server.js";
+import { BodyTooLarge, claimWebhookDelivery, firstHeader, staleDeliveryRefusal, json, parseJson, proposeFromWebhook, readCappedBody, shadowBuiltin } from "../../lib/webhook.server.js";
 import { applyPullRequestEvent, applyPushEvent } from "../../lib/revert.server.js";
 
 export const config = { mode: "app" };
@@ -49,13 +49,19 @@ export async function action({ request }: { request: Request }): Promise<Respons
     return json(401, { title: "bad webhook signature" });
   }
 
-  // Signed, but not necessarily fresh: the delivery id is an unsigned header,
-  // so a captured body re-sent under a new id must still collapse — hence the
-  // claim on the signed bytes beside it.
-  if (!(await claimDeliveryByBody("github", body)) || !(await claimDelivery("github", firstHeader(request, "x-github-delivery")))) {
-    return json(200, { ok: true, skipped: "duplicate delivery" });
-  }
+  // Signed, but not necessarily fresh. A payload older than the replay
+  // ledger remembers is refused on its own timestamps; inside that, the
+  // delivery id is an unsigned header, so a captured body re-sent under a new
+  // id must still collapse — hence the claim on the signed bytes beside it.
+  // A delivery whose processing fails gives its claims back for the retry.
+  const stale = staleDeliveryRefusal(body, "github");
+  if (stale !== null) return stale;
+  const claim = await claimWebhookDelivery("github", body, firstHeader(request, "x-github-delivery"));
+  if (claim === null) return json(200, { ok: true, skipped: "duplicate delivery" });
+  return claim.settle(() => handle(request, body));
+}
 
+async function handle(request: Request, body: string): Promise<Response> {
   const event = request.headers.get("x-github-event") ?? "";
   // A5: a failed workflow run on one of Ship's own PRs → review task.
   if (event === "workflow_run") {

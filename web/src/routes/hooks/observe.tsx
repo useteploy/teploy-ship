@@ -1,7 +1,6 @@
 import {
   BodyTooLarge,
-  claimDelivery,
-  claimDeliveryByBody,
+  claimWebhookDelivery,
   firstHeader,
   incidentTaskFromObserveAlert,
   json,
@@ -10,6 +9,7 @@ import {
   proposeFromWebhook,
   readCappedBody,
   shadowBuiltin,
+  staleDeliveryRefusal,
   verifyObserveSignature,
 } from "../../lib/webhook.server.js";
 
@@ -67,10 +67,16 @@ export async function action({ request }: { request: Request }): Promise<Respons
   // replay that gets past this collapses onto the existing task rather than
   // opening a second incident.
   // And on the signed bytes, like the forges: neither header is signed.
-  if (!(await claimDeliveryByBody("observe", body)) || !(await claimDelivery("observe", firstHeader(request, "x-observe-delivery", "x-observe-signature")))) {
-    return json(200, { ok: true, skipped: "duplicate delivery" });
-  }
+  // The signed timestamp header bounds freshness already; the payload's own
+  // fire time is checked too, and a failed proposal gives its claims back.
+  const stale = staleDeliveryRefusal(body, "observe");
+  if (stale !== null) return stale;
+  const claim = await claimWebhookDelivery("observe", body, firstHeader(request, "x-observe-delivery", "x-observe-signature"));
+  if (claim === null) return json(200, { ok: true, skipped: "duplicate delivery" });
+  return claim.settle(() => handle(body));
+}
 
+async function handle(body: string): Promise<Response> {
   const payload = parseJson<Parameters<typeof incidentTaskFromObserveAlert>[0]>(body);
   if (payload === null) return json(400, { title: "malformed JSON body" });
   // The repo binding is the one I/O step and it happens here, not in the pure

@@ -6,7 +6,7 @@ import {
   shipAuthored,
 } from "../../lib/ship.server.js";
 
-import { BodyTooLarge, claimDelivery, claimDeliveryByBody, firstHeader, json, parseJson, proposeFromWebhook, readCappedBody, shadowBuiltin } from "../../lib/webhook.server.js";
+import { BodyTooLarge, claimWebhookDelivery, firstHeader, json, staleDeliveryRefusal, parseJson, proposeFromWebhook, readCappedBody, shadowBuiltin } from "../../lib/webhook.server.js";
 import { applyPullRequestEvent, applyPushEvent } from "../../lib/revert.server.js";
 
 export const config = { mode: "app" };
@@ -63,12 +63,18 @@ export async function action({ request }: { request: Request }): Promise<Respons
   }
 
   // Signed but not necessarily fresh: a captured delivery replays forever.
-  // The delivery id is an unsigned header, so the signed bytes are claimed
-  // too — a captured body under a fresh id is still the same delivery.
-  if (!(await claimDeliveryByBody("forgejo", body)) || !(await claimDelivery("forgejo", firstHeader(request, "x-forgejo-delivery", "x-gitea-delivery")))) {
-    return json(200, { ok: true, skipped: "duplicate delivery" });
-  }
+  // A payload older than the replay ledger remembers is refused on its own
+  // timestamps; inside that, the delivery id is an unsigned header, so the
+  // signed bytes are claimed too — a captured body under a fresh id is still
+  // the same delivery. A delivery whose processing fails gives its claims back.
+  const stale = staleDeliveryRefusal(body, "forgejo");
+  if (stale !== null) return stale;
+  const claim = await claimWebhookDelivery("forgejo", body, firstHeader(request, "x-forgejo-delivery", "x-gitea-delivery"));
+  if (claim === null) return json(200, { ok: true, skipped: "duplicate delivery" });
+  return claim.settle(() => handle(request, body));
+}
 
+async function handle(request: Request, body: string): Promise<Response> {
   const event = request.headers.get("x-gitea-event") ?? request.headers.get("x-forgejo-event") ?? "";
   // A5: a failed workflow run on one of Ship's own PRs → review task
   // (Forgejo's workflow_run payload mirrors GitHub's).
