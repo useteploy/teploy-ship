@@ -24,7 +24,9 @@ registerHooks({
 });
 
 const { shipRuntime } = await import("./store.server.js");
-const { signSession, SESSION_COOKIE, currentUser } = await import("./session.server.js");
+const { issueSession, SESSION_COOKIE, currentUser } = await import("./session.server.js");
+/** One live session per principal shape, minted once: a session is a server-side record now, and its cookie names it. */
+const VIEWER_COOKIE = `${SESSION_COOKIE}=${await issueSession({ user: "vic", role: "viewer" }, "sso")}`;
 const { CONTENT_TEXT_LIMIT, scrubDeep } = await import("./run-read.server.js");
 const runtime = (await shipRuntime()) as ShipRuntime;
 
@@ -133,7 +135,7 @@ type Who = "master" | "viewer" | "status" | "content";
 function as(who: Who, path: string): Request {
   const headers = new Headers({ "sec-fetch-site": "same-origin" });
   if (who === "master") headers.set("authorization", `Bearer ${MASTER}`);
-  else if (who === "viewer") headers.set("cookie", `${SESSION_COOKIE}=${signSession({ user: "vic", role: "viewer" }, "sso")}`);
+  else if (who === "viewer") headers.set("cookie", VIEWER_COOKIE);
   else headers.set("authorization", `Bearer ${(who === "status" ? tokStatus : tokContent).plaintext}`);
   return new Request(`http://ship.internal${path}`, { headers });
 }

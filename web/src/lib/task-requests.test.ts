@@ -10,13 +10,16 @@ process.env.SHIP_STORE = "file";
 process.env.TEPLOY_SHIP_STATE = mkdtempSync(join(tmpdir(), "ship-requests-"));
 const { action } = await import("../routes/index.js");
 const { shipRuntime } = await import("./store.server.js");
-const { signSession, SESSION_COOKIE } = await import("./session.server.js");
+const { issueSession, SESSION_COOKIE } = await import("./session.server.js");
+/** One live session per principal shape, minted once: a session is a server-side record now, and its cookie names it. */
+const EDITOR_COOKIE = `${SESSION_COOKIE}=${await issueSession({ user: "editor", role: "editor" }, "sso")}`;
+const VIEWER_COOKIE = `${SESSION_COOKIE}=${await issueSession({ user: "viewer", role: "viewer" }, "sso")}`;
 const runtime = await shipRuntime();
 await runtime.governance.setAuthority("approve", { roles: ["admin"], users: [] });
 const url = "https://git.example.com/team/site";
 await runtime.projects.set({ repo: url, url, autoMerge: false, autoDeploy: false });
 function request(role: "editor" | "viewer", fields: Record<string, string>) {
-  return new Request("http://ship.test/", { method: "POST", headers: { cookie: `${SESSION_COOKIE}=${signSession({ user: role, role }, "sso")}` }, body: new URLSearchParams(fields) });
+  return new Request("http://ship.test/", { method: "POST", headers: { cookie: role === "editor" ? EDITOR_COOKIE : VIEWER_COOKIE }, body: new URLSearchParams(fields) });
 }
 test("teammate can submit a deduplicated plan request without launching; viewer cannot submit", async () => {
   const fields = { intent: "submit-request", task: "Plan simpler wording", journey: "plan", repo: url, requestId: randomUUID() };

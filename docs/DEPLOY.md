@@ -167,8 +167,8 @@ from the public npm registry.
 # nothing to build first — the image compiles from this checkout
 
 # secrets (once; injected into web + worker on every deploy)
-teploy secret set SHIP_WEB_TOKEN=<dashboard login/bearer>
-teploy secret set SHIP_SESSION_SECRET=<signs dashboard sessions>
+teploy secret set SHIP_WEB_TOKEN=<dashboard login/bearer, 32+ random characters>
+teploy secret set SHIP_SESSION_SECRET=<optional, 32+ characters; signs dashboard sessions>
 teploy secret set SHIP_WEBHOOK_SECRET=<webhook HMAC>
 teploy secret set SHIP_GIT_TOKEN=<forgejo/gitea deploy token>
 teploy secret set SHIP_GITHUB_TOKEN=<github token>        # only for github.com repos
@@ -204,9 +204,32 @@ Teploy roles.
 | `viewer` | read-only |
 
 Create accounts in Settings → Users (Account has self-service password
-change). Passwords are scrypt-hashed; sessions are stateless signed
-cookies and a local user's role is re-read from the store on every
-request, so a demotion takes effect immediately.
+change). Passwords are scrypt-hashed, and a local user's role is re-read from
+the store on every request, so a demotion takes effect immediately.
+
+**Sessions are revocable** (since the 2026-12 audit). The `ship_session`
+cookie is signed and names a server-side session row (`ship_web_sessions`, or
+`web-sessions.json` in file mode, holding only a SHA-256 of the id), which is
+checked on every request:
+
+- **Sign out** ends that session on the server, not just in the browser.
+- **Changing your password** ends every other session of the account; an
+  admin **password reset** or **removing an account** ends all of them.
+- **Account → "Sign out everywhere else"** ends every other session of the
+  identity you are signed in as (for the master token: every session opened
+  with it). **Rotating `SHIP_WEB_TOKEN`** ends every session opened with it.
+- A session idles out after **3 days** without a visit and ends **7 days**
+  after sign-in however active it is (an SSO session also re-authenticates at
+  the IdP every 12 hours).
+
+**The signing key.** `SHIP_SESSION_SECRET` (at least 32 characters) if set;
+otherwise Ship generates a random key on first boot and keeps it in the state
+directory as `session-secret`, mode 0600 (`/data/session-secret` in the
+image). It is never derived from `SHIP_WEB_TOKEN`. Deleting the file (or
+changing the variable) signs everyone out. Run every web process of one
+deployment on the same state volume, or set `SHIP_SESSION_SECRET` on all of
+them. `SHIP_WEB_TOKEN` itself must be at least 16 characters (32+ random
+recommended): `teploy-ship web` refuses to start with a shorter one.
 
 ### Scoped API tokens
 
@@ -1340,7 +1363,7 @@ which executes model-authored commands.
 | `SHIP_PUBLISH_HARD_MAX_FILES` | unset | The blast-radius cap: above this many files the push is **refused outright** — the refusal is a recorded step and the work stays in the run's log. Unset by default; set it lower than the draft limit above when the worker runs unattended against real repositories. |
 | `SHIP_SELFWATCH_INTERVAL_S` | `60` | The worker's self-observability pass: queue depth, worker heartbeat ages, and stuck-run detection (no recorded event for 30 min while a run is neither finished nor parked). Emitted to Observe's log ingest when an Observe endpoint + ingest key are set (`service_name: teploy-ship`, overridable via `OTEL_SERVICE_NAME`); anomalies are logged locally either way. `0` disables. Detection reports and never kills — a stuck-looking run may be a long thinking call. |
 | `SHIP_WEBHOOK_MAX_BYTES` | `1048576` | Cap on a webhook body, applied **before** the signature is computed. |
-| `SHIP_SESSION_SECRET` | derived from `SHIP_WEB_TOKEN` | Signs dashboard sessions. Setting it lets account sessions survive a token rotation; sessions established *with the master token* still die on rotation, so rotating remains revocation. |
+| `SHIP_SESSION_SECRET` | a random key generated on first boot, kept as `session-secret` (0600) in the state directory | Signs dashboard sessions. Never derived from `SHIP_WEB_TOKEN`. At least 32 characters when set; unset it and every web process reads the key file instead (all web processes of one deployment must share the state volume). Changing it, or deleting the file, signs everyone out. Sessions established *with the master token* die on a token rotation whatever this is set to, so rotating remains revocation. |
 | `SHIP_TRUST_PROXY` | unset | Believe `X-Forwarded-Proto`/`-Host`/`-For`. Only set it when something in front actually overwrites those headers. |
 
 **Which model to point it at.** Any Anthropic- or OpenAI-compatible endpoint

@@ -8,9 +8,11 @@ process.env.SHIP_STORE="file";
 process.env.TEPLOY_SHIP_STATE=mkdtempSync(join(tmpdir(),"ship-recovery-web-"));
 const {action,loader}=await import("../routes/recovery.js");
 const {shipRuntime}=await import("./store.server.js");
-const {signSession,SESSION_COOKIE}=await import("./session.server.js");
+const {issueSession,SESSION_COOKIE}=await import("./session.server.js");
+// One live session per role, minted once: a session is a server-side record now, and its cookie names it.
+const COOKIES={"admin":`${SESSION_COOKIE}=${await issueSession({user:"admin",role:"admin"},"sso")}`,"viewer":`${SESSION_COOKIE}=${await issueSession({user:"viewer",role:"viewer"},"sso")}`};
 const runtime=await shipRuntime();
-const request=(role:"admin"|"viewer",post=false)=>new Request("http://ship.test/recovery",{method:post?"POST":"GET",headers:{cookie:`${SESSION_COOKIE}=${signSession({user:role,role},"sso")}`},...(post?{body:new URLSearchParams({runId:"run-recovery"})}:{})});
+const request=(role:"admin"|"viewer",post=false)=>new Request("http://ship.test/recovery",{method:post?"POST":"GET",headers:{cookie:COOKIES[role]},...(post?{body:new URLSearchParams({runId:"run-recovery"})}:{})});
 test("recovery requires current launch authority and publishes the accepted task only once",async()=>{
   await runtime.governance.setAuthority("approve",{roles:["admin"],users:[]});
   const at=new Date().toISOString();

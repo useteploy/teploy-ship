@@ -19,13 +19,13 @@ process.env.SHIP_CONFIG_KEY = "h2-web-test-key";
 
 const { shipRuntime } = await import("./store.server.js");
 const projectsRoute = await import("../routes/projects.js");
-const { signSession, SESSION_COOKIE } = await import("./session.server.js");
+const { issueSession, SESSION_COOKIE } = await import("./session.server.js");
 // Handlers check the caller's role themselves now (route-access.server.ts), so
 // a request with no session is a 401 before the route's own grant check runs.
 // The "not permitted" cases therefore ride a signed-in viewer, who holds no
 // grant — which is the case these tests were always about.
 const ADMIN = { authorization: "Bearer h2-web-tests" };
-const VIEWER = { cookie: `${SESSION_COOKIE}=${signSession({ user: "viewer", role: "viewer" }, "sso")}` };
+const VIEWER = { cookie: `${SESSION_COOKIE}=${await issueSession({ user: "viewer", role: "viewer" }, "sso")}` };
 
 const REPO_URL = "https://git.example.com/team/creds";
 const STORED = "sk-ant-WEBSTORED-4242424242";

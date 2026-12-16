@@ -188,9 +188,10 @@ const authorizeRequest: MiddlewareFn = async (request, _context, next) => {
 };
 
 /**
- * Slide a browser session's 30-day expiry forward (at most daily) on any
- * authorized page or API request. A response that already sets the session
- * cookie (logout, a fresh login) owns it and is left alone.
+ * Slide a browser session's idle expiry forward (at most daily) on any
+ * authorized page or API request — never past the session's absolute expiry,
+ * which lives server-side (session.server.ts). A response that already sets the
+ * session cookie (logout, a fresh login) owns it and is left alone.
  */
 async function withSessionRenewal(request: Request, response: Response): Promise<Response> {
   if (response.headers.getSetCookie().some((c) => c.startsWith(`${SESSION_COOKIE}=`))) return response;

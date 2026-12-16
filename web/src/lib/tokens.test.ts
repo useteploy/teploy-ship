@@ -21,7 +21,11 @@ registerHooks({
 });
 
 const { shipRuntime } = await import("./store.server.js");
-const { signSession, SESSION_COOKIE, currentUser } = await import("./session.server.js");
+const { issueSession, SESSION_COOKIE, currentUser } = await import("./session.server.js");
+/** One live session per principal shape, minted once: a session is a server-side record now, and its cookie names it. */
+const VIEWER_COOKIE = `${SESSION_COOKIE}=${await issueSession({ user: "viewer", role: "viewer" }, "sso")}`;
+const EDITOR_COOKIE = `${SESSION_COOKIE}=${await issueSession({ user: "editor", role: "editor" }, "sso")}`;
+const ADMIN_ACCOUNT_COOKIE = `${SESSION_COOKIE}=${await issueSession({ user: "ada", role: "admin" }, "sso")}`;
 const { createToken, listTokens, revokeToken, tokenInputOf } = await import("./tokens.server.js");
 const { middleware } = await import("../routes/_layout.js");
 const tokensRoute = await import("../routes/api/tokens/index.js");
@@ -43,7 +47,8 @@ function as(who: Who, path: string, init: RequestInit = {}): Request {
   const headers = new Headers(init.headers);
   headers.set("sec-fetch-site", "same-origin");
   if (who === "master") headers.set("authorization", `Bearer ${MASTER}`);
-  else if (who === "viewer" || who === "editor") headers.set("cookie", `${SESSION_COOKIE}=${signSession({ user: who, role: who }, "sso")}`);
+  else if (who === "viewer") headers.set("cookie", VIEWER_COOKIE);
+  else if (who === "editor") headers.set("cookie", EDITOR_COOKIE);
   return new Request(`http://ship.internal${path}`, { ...init, headers });
 }
 /** A request carrying whatever scoped token `mint` last returned. */
@@ -240,7 +245,7 @@ test("a viewer or an editor is refused the same way; only the master credential 
     assert.equal(await statusOf(() => settings.action({ request: as(who, "/settings", { method: "POST", body: new URLSearchParams({ intent: "token-create", name: "x", capabilities: "runs:status", repos: "a/b" }) }), params: {} })), 403, `${who} settings mint`);
   }
   // An admin ACCOUNT (a cookie) is an admin too: the gate is the role, not the credential.
-  const adminCookie = new Request("http://ship.internal/api/tokens", { headers: { cookie: `${SESSION_COOKIE}=${signSession({ user: "ada", role: "admin" }, "sso")}` } });
+  const adminCookie = new Request("http://ship.internal/api/tokens", { headers: { cookie: ADMIN_ACCOUNT_COOKIE } });
   assert.equal(await statusOf(() => tokensRoute.loader(listArgs(adminCookie))), 200);
 });
 

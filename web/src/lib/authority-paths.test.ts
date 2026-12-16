@@ -10,7 +10,11 @@ process.env.SHIP_WEB_TOKEN ??= "test-token";
 process.env.TEPLOY_SHIP_STATE ??= mkdtempSync(join(tmpdir(), "ship-web-authz-"));
 process.env.SHIP_STORE ??= "file";
 
-const { requiredRole, signSession, SESSION_COOKIE } = await import("./session.server.js");
+const { requiredRole, issueSession, SESSION_COOKIE } = await import("./session.server.js");
+/** One live session per principal shape, minted once (a session is a server-side record now; its cookie names it). */
+const ADMIN_COOKIE = `${SESSION_COOKIE}=${await issueSession({ user: "token", role: "admin" })}`;
+const EDITOR_COOKIE = `${SESSION_COOKIE}=${await issueSession({ user: "editor", role: "editor" }, "sso")}`;
+const VIEWER_COOKIE = `${SESSION_COOKIE}=${await issueSession({ user: "viewer", role: "viewer" }, "sso")}`;
 const connect = await import("../routes/connect/index.js");
 const connectReturn = await import("../routes/connect/return.js");
 // The wire name comes from the constant, never a literal: a test that spelled it
@@ -32,11 +36,9 @@ type Role = "viewer" | "editor" | "admin";
 function as(role: Role | null, url: string, init: RequestInit = {}): Request {
   const headers = new Headers(init.headers);
   headers.set("sec-fetch-site", "same-origin");
-  if (role === "admin") {
-    headers.set("cookie", `${SESSION_COOKIE}=${signSession({ user: "token", role: "admin" })}`);
-  } else if (role !== null) {
-    headers.set("cookie", `${SESSION_COOKIE}=${signSession({ user: role, role }, "sso")}`);
-  }
+  if (role === "admin") headers.set("cookie", ADMIN_COOKIE);
+  else if (role === "editor") headers.set("cookie", EDITOR_COOKIE);
+  else if (role === "viewer") headers.set("cookie", VIEWER_COOKIE);
   return new Request(url, { ...init, headers });
 }
 
@@ -102,7 +104,7 @@ test("an admin's connect POST is still refused when it did not come from this si
       method: "POST",
       body: form({ akiroo: "https://a.akiroo.test" }),
       headers: {
-        cookie: `${SESSION_COOKIE}=${signSession({ user: "token", role: "admin" })}`,
+        cookie: ADMIN_COOKIE,
         "sec-fetch-site": "cross-site",
       },
     }),

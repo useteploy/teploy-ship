@@ -37,7 +37,7 @@ registerHooks({
 });
 
 const { shipRuntime } = await import("./store.server.js");
-const { signSession, SESSION_COOKIE, sameOrigin } = await import("./session.server.js");
+const { issueSession, SESSION_COOKIE, sameOrigin } = await import("./session.server.js");
 const { handleMcp, originAllowed, visibleTools } = await import("./mcp.server.js");
 const { ROUTE_ACCESS, SCOPED_TOKEN_ACCESS } = await import("./route-access.server.js");
 const { middleware } = await import("../routes/_layout.js");
@@ -46,6 +46,10 @@ const runtime = (await shipRuntime()) as ShipRuntime;
 const { MCP_BODY_LIMIT_BYTES } = await import("../../../dist/mcp-server.js");
 const { liveWatchKey } = await import("../../../dist/live-view.js");
 const { requestKey } = await import("../../../dist/workspace-requests.js");
+
+/** Live session cookies, minted once each: a session is server-side now, and one cookie serves every request that carries it until it is revoked. */
+const ADMIN_COOKIE = `${SESSION_COOKIE}=${await issueSession({ user: "token", role: "admin" })}`;
+const EDITOR_COOKIE = `${SESSION_COOKIE}=${await issueSession({ user: "vic", role: "editor" }, "sso")}`;
 
 type RouteLoader = (args: { request: Request; params: Record<string, string>; context: undefined }) => Promise<Response>;
 async function loaderOf(path: string): Promise<RouteLoader> {
@@ -197,7 +201,7 @@ async function configSnapshot(): Promise<string> {
 test("flag off: POST /api/mcp is 404 for every caller, and so is GET", async () => {
   for (const off of [{}, { SHIP_MCP_SERVER: "" }, { SHIP_MCP_SERVER: "0" }, { SHIP_MCP_SERVER: "off" }]) {
     const env = { SHIP_WEB_TOKEN: MASTER, ...off };
-    for (const headers of [{}, bearer(tokContent.plaintext), bearer(MASTER), { cookie: `${SESSION_COOKIE}=${signSession({ user: "token", role: "admin" })}` }]) {
+    for (const headers of [{}, bearer(tokContent.plaintext), bearer(MASTER), { cookie: ADMIN_COOKIE }]) {
       for (const method of ["POST", "GET"]) {
         const res = await send(request(method === "POST" ? rpc("ping") : undefined, headers, method), { env });
         assert.equal(res.status, 404, `${method} ${JSON.stringify(Object.keys(headers))} ${JSON.stringify(off)}`);
@@ -259,7 +263,7 @@ test("the layout exempts exactly /api/mcp and the table classifies it public: a 
   // Everyone else reaches the handler too, and the handler is what refuses them.
   assert.equal((await through(request(rpc("ping"), bearer(MASTER)))).status, 401);
   assert.equal((await through(request(rpc("ping")))).status, 401);
-  const session = request(rpc("ping"), { cookie: `${SESSION_COOKIE}=${signSession({ user: "token", role: "admin" })}` });
+  const session = request(rpc("ping"), { cookie: ADMIN_COOKIE });
   assert.equal((await through(session)).status, 401, "an admin session is nobody here");
   // With the flag off the answer through the middleware is the 404.
   const saved = process.env.SHIP_MCP_SERVER;
@@ -278,8 +282,8 @@ test("the master token is 401, a session is 401, nobody is 401 — only a scoped
   const cases: Array<[string, Record<string, string>]> = [
     ["the master token", bearer(MASTER)],
     ["nobody", {}],
-    ["an admin session", { cookie: `${SESSION_COOKIE}=${signSession({ user: "token", role: "admin" })}` }],
-    ["an editor session", { cookie: `${SESSION_COOKIE}=${signSession({ user: "vic", role: "editor" }, "sso")}` }],
+    ["an admin session", { cookie: ADMIN_COOKIE }],
+    ["an editor session", { cookie: EDITOR_COOKIE }],
     ["the legacy master cookie", { cookie: `ship_token=${MASTER}` }],
     ["an unknown scoped token", bearer("tps_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")],
     ["the master token in a query-like header", { "x-api-key": MASTER }],
@@ -293,7 +297,7 @@ test("the master token is 401, a session is 401, nobody is 401 — only a scoped
     assert.equal(res.headers.get("www-authenticate"), 'Bearer realm="teploy-ship"', label);
   }
   // A refused bearer is never rescued by a cookie beside it: no fallback, as a session route would have.
-  const both = await send(request(rpc("ping"), { ...bearer("tps_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), cookie: `${SESSION_COOKIE}=${signSession({ user: "token", role: "admin" })}` }));
+  const both = await send(request(rpc("ping"), { ...bearer("tps_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), cookie: ADMIN_COOKIE }));
   assert.equal(both.status, 401);
   // The master credential is refused BY NAME, not by shape: it is 401 even when an operator picked a value shaped like a scoped token.
   const saved = process.env.SHIP_WEB_TOKEN;
@@ -305,7 +309,7 @@ test("the master token is 401, a session is 401, nobody is 401 — only a scoped
     process.env.SHIP_WEB_TOKEN = saved;
   }
   // A valid scoped bearer decides, cookie or no cookie — even an admin's.
-  const decisive = await send(request(rpc("ping"), bearer(tokStatus.plaintext, { cookie: `${SESSION_COOKIE}=${signSession({ user: "token", role: "admin" })}` })));
+  const decisive = await send(request(rpc("ping"), bearer(tokStatus.plaintext, { cookie: ADMIN_COOKIE })));
   assert.equal(decisive.status, 200);
   assert.deepEqual(decisive.json.result, {});
   // The refusal is a fixed sentence: no token value, the server's or the caller's, is ever in it.

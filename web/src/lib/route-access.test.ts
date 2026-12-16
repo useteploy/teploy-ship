@@ -22,7 +22,15 @@ registerHooks({
   },
 });
 
-const { requiredRole, roleAllows, signSession, SESSION_COOKIE } = await import("./session.server.js");
+const { requiredRole, roleAllows, issueSession, SESSION_COOKIE } = await import("./session.server.js");
+/**
+ * One live session per principal shape, minted once. Sessions are server-side
+ * records now: a cookie is a name for its row, not a self-contained claim, so
+ * the same cookie serves every request that carries it until it is revoked.
+ */
+const ADMIN_COOKIE = `${SESSION_COOKIE}=${await issueSession({ user: "token", role: "admin" })}`;
+const EDITOR_COOKIE = `${SESSION_COOKIE}=${await issueSession({ user: "editor", role: "editor" }, "sso")}`;
+const VIEWER_COOKIE = `${SESSION_COOKIE}=${await issueSession({ user: "viewer", role: "viewer" }, "sso")}`;
 const { gatePath, ROUTE_ACCESS, routeNeed } = await import("./route-access.server.js");
 const { middleware } = await import("../routes/_layout.js");
 type RoutePattern = keyof typeof ROUTE_ACCESS;
@@ -36,8 +44,9 @@ const PRINCIPALS: Array<Role | null> = [null, "viewer", "editor", "admin"];
 /** A request as `role`. Same session shapes as authority-paths.test.ts: the role rides in the cookie. */
 function as(role: Role | null, path: string, method = "GET"): Request {
   const headers = new Headers({ "sec-fetch-site": "same-origin" });
-  if (role === "admin") headers.set("cookie", `${SESSION_COOKIE}=${signSession({ user: "token", role: "admin" })}`);
-  else if (role !== null) headers.set("cookie", `${SESSION_COOKIE}=${signSession({ user: role, role }, "sso")}`);
+  if (role === "admin") headers.set("cookie", ADMIN_COOKIE);
+  else if (role === "editor") headers.set("cookie", EDITOR_COOKIE);
+  else if (role === "viewer") headers.set("cookie", VIEWER_COOKIE);
   return new Request(`http://ship.internal${path}`, {
     method,
     headers,

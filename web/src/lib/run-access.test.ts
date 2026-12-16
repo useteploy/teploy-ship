@@ -23,7 +23,9 @@ registerHooks({
 });
 
 const { shipRuntime } = await import("./store.server.js");
-const { signSession, SESSION_COOKIE } = await import("./session.server.js");
+const { issueSession, SESSION_COOKIE } = await import("./session.server.js");
+/** One live session per principal shape, minted once: a session is a server-side record now, and its cookie names it. */
+const VIEWER_COOKIE = `${SESSION_COOKIE}=${await issueSession({ user: "vic", role: "viewer" }, "sso")}`;
 const { mayViewRun, mayViewArtifact, repoOfRun, runRepoOf } = await import("./run-access.server.js");
 const { liveViewResponse } = await import("./live-view.server.js");
 const { runData } = await import("./run-data.server.js");
@@ -82,7 +84,7 @@ type Who = "master" | "viewer" | { plaintext: string };
 function as(auth: Who, path: string): Request {
   const headers = new Headers({ "sec-fetch-site": "same-origin" });
   if (auth === "master") headers.set("authorization", `Bearer ${MASTER}`);
-  else if (auth === "viewer") headers.set("cookie", `${SESSION_COOKIE}=${signSession({ user: "vic", role: "viewer" }, "sso")}`);
+  else if (auth === "viewer") headers.set("cookie", VIEWER_COOKIE);
   else headers.set("authorization", `Bearer ${auth.plaintext}`);
   return new Request(`http://ship.internal${path}`, { headers });
 }

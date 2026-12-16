@@ -66,7 +66,7 @@ export async function action({ request }: { request: Request }): Promise<Respons
   // The same trusted-proxy ladder OIDC uses. Reading X-Forwarded-Proto
   // unconditionally let a caller choose the scheme and strip Secure from a
   // privileged cookie on an HTTPS deployment.
-  const cookie = sessionSetCookie(principal, requestIsSecure(request));
+  const cookie = await sessionSetCookie(principal, requestIsSecure(request));
   return new Response(null, { status: 302, headers: { location: next, "set-cookie": cookie } });
 }
 

@@ -13,13 +13,13 @@ process.env.SHIP_WEB_TOKEN = "workspace-tests";
 // budget for the "manual" source is not what they are about.
 process.env.SHIP_DAILY_BUDGET_USD = "100";
 const { shipRuntime } = await import("./store.server.js");
-const { signSession, SESSION_COOKIE } = await import("./session.server.js");
+const { issueSession, SESSION_COOKIE } = await import("./session.server.js");
 // Handlers check the caller's role themselves now (route-access.server.ts), so
 // a request with no session is a 401 before the route's own grant check runs.
 // The "not permitted" cases therefore ride a signed-in viewer, who holds no
 // grant — which is the case these tests were always about.
 const ADMIN = { authorization: "Bearer workspace-tests" };
-const VIEWER = { cookie: `${SESSION_COOKIE}=${signSession({ user: "viewer", role: "viewer" }, "sso")}` };
+const VIEWER = { cookie: `${SESSION_COOKIE}=${await issueSession({ user: "viewer", role: "viewer" }, "sso")}` };
 const templates = await import("../routes/workflows.js");
 const setup = await import("../routes/setup.js");
 const run = await import("../routes/runs/[id].js");
