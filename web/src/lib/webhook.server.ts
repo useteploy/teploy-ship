@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { RepoNotAllowedError, proposeExternal } from "teploy-ship/runtime";
 import type { ProposeInput } from "teploy-ship/runtime";
 import {
@@ -88,6 +90,12 @@ export function parseJson<T>(body: string): T | null {
  * (X-GitHub-Delivery, X-Forgejo-Delivery / X-Gitea-Delivery) — recording it
  * before acting turns "signed" into "signed and seen once".
  *
+ * The id travels in a header OUTSIDE the signature, so on its own it stops a
+ * replay that keeps the id and not one that sends the captured bytes under a
+ * fresh id. Receivers therefore claim TWO keys: the id, and
+ * `claimDeliveryByBody` — identical signed bytes are the same delivery
+ * whatever id they travel under.
+ *
  * Returns true when the delivery is NEW (caller should proceed). Recording is
  * atomic, so two concurrent deliveries of the same id collapse to one winner.
  */
@@ -95,6 +103,16 @@ export async function claimDelivery(source: string, deliveryId: string | null): 
   if (deliveryId === null || deliveryId.trim() === "") return true; // nothing to dedupe on
   const runtime = await shipRuntime();
   return runtime.deliveries.claim(source, deliveryId.trim());
+}
+
+/**
+ * Claim the SIGNED BYTES of a delivery (audit 2026-12, S-6). True when no
+ * delivery with exactly these bytes was claimed before. A forge's delivery id
+ * is an unsigned header a replay can change; the body is what the HMAC covers.
+ */
+export async function claimDeliveryByBody(source: string, body: string): Promise<boolean> {
+  const runtime = await shipRuntime();
+  return runtime.deliveries.claim(`${source}-body`, `sha256:${createHash("sha256").update(body).digest("hex")}`);
 }
 
 export function firstHeader(request: Request, ...names: string[]): string | null {

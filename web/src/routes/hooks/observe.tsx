@@ -1,6 +1,7 @@
 import {
   BodyTooLarge,
   claimDelivery,
+  claimDeliveryByBody,
   firstHeader,
   incidentTaskFromObserveAlert,
   json,
@@ -65,7 +66,8 @@ export async function action({ request }: { request: Request }): Promise<Respons
   // Belt and braces regardless — `observe:<alert_id>` dedupes at intake, so a
   // replay that gets past this collapses onto the existing task rather than
   // opening a second incident.
-  if (!(await claimDelivery("observe", firstHeader(request, "x-observe-delivery", "x-observe-signature")))) {
+  // And on the signed bytes, like the forges: neither header is signed.
+  if (!(await claimDeliveryByBody("observe", body)) || !(await claimDelivery("observe", firstHeader(request, "x-observe-delivery", "x-observe-signature")))) {
     return json(200, { ok: true, skipped: "duplicate delivery" });
   }
 

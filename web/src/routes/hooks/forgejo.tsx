@@ -6,7 +6,7 @@ import {
   shipAuthored,
 } from "../../lib/ship.server.js";
 
-import { BodyTooLarge, claimDelivery, firstHeader, json, parseJson, proposeFromWebhook, readCappedBody, shadowBuiltin } from "../../lib/webhook.server.js";
+import { BodyTooLarge, claimDelivery, claimDeliveryByBody, firstHeader, json, parseJson, proposeFromWebhook, readCappedBody, shadowBuiltin } from "../../lib/webhook.server.js";
 import { applyPullRequestEvent, applyPushEvent } from "../../lib/revert.server.js";
 
 export const config = { mode: "app" };
@@ -63,7 +63,9 @@ export async function action({ request }: { request: Request }): Promise<Respons
   }
 
   // Signed but not necessarily fresh: a captured delivery replays forever.
-  if (!(await claimDelivery("forgejo", firstHeader(request, "x-forgejo-delivery", "x-gitea-delivery")))) {
+  // The delivery id is an unsigned header, so the signed bytes are claimed
+  // too — a captured body under a fresh id is still the same delivery.
+  if (!(await claimDeliveryByBody("forgejo", body)) || !(await claimDelivery("forgejo", firstHeader(request, "x-forgejo-delivery", "x-gitea-delivery")))) {
     return json(200, { ok: true, skipped: "duplicate delivery" });
   }
 

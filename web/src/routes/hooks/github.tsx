@@ -6,7 +6,7 @@ import {
   shipAuthored,
 } from "../../lib/ship.server.js";
 
-import { BodyTooLarge, claimDelivery, firstHeader, json, parseJson, proposeFromWebhook, readCappedBody, shadowBuiltin } from "../../lib/webhook.server.js";
+import { BodyTooLarge, claimDelivery, claimDeliveryByBody, firstHeader, json, parseJson, proposeFromWebhook, readCappedBody, shadowBuiltin } from "../../lib/webhook.server.js";
 import { applyPullRequestEvent, applyPushEvent } from "../../lib/revert.server.js";
 
 export const config = { mode: "app" };
@@ -49,7 +49,10 @@ export async function action({ request }: { request: Request }): Promise<Respons
     return json(401, { title: "bad webhook signature" });
   }
 
-  if (!(await claimDelivery("github", firstHeader(request, "x-github-delivery")))) {
+  // Signed, but not necessarily fresh: the delivery id is an unsigned header,
+  // so a captured body re-sent under a new id must still collapse — hence the
+  // claim on the signed bytes beside it.
+  if (!(await claimDeliveryByBody("github", body)) || !(await claimDelivery("github", firstHeader(request, "x-github-delivery")))) {
     return json(200, { ok: true, skipped: "duplicate delivery" });
   }
 
