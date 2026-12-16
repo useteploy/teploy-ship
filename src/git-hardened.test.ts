@@ -173,7 +173,11 @@ async function rig(name: string, executorEnv: (rig: { dir: string; trap: string;
   );
   await chmod(trapFile, 0o755);
   const trap = `sh ${trapFile}`;
-  const inner = new LocalExecutor({ root: dir, env: { ...executorEnv({ dir, trap, leaks }) } });
+  // A developer machine's `NO_PROXY=127.0.0.1,localhost` (as this one's shell
+  // has) makes git bypass the rigged proxy for the loopback forge, which
+  // switched the "redirect" controls off — the measurement still passed, for
+  // a reason that had nothing to do with the hardening. The rig decides.
+  const inner = new LocalExecutor({ root: dir, env: { no_proxy: "", NO_PROXY: "", ...executorEnv({ dir, trap, leaks }) } });
   const calls: Rig["work"]["calls"] = [];
   const work = {
     calls,

@@ -75,9 +75,12 @@
  *
  * WHAT THIS DOES NOT CLOSE (tier 2; AUDIT_OPEN.md, "SHIP-02"): the agent and
  * this git share a container and a uid. A process the agent left running can
- * read `/proc/<pid>/environ` of the credentialed git, or race the shadow
- * directory; and in the sandbox the run user has passwordless sudo, so it can
- * replace the `git` on PATH. Only publishing from a repository the harness
+ * read `/proc/<pid>/environ` of the credentialed git or of the shell that
+ * started it, or race the shadow directory; and one uid can replace anything
+ * it can write, `sh` and `git` included. The sandbox images carry no sudo
+ * since 2026-12 and put the root-owned system directories first on PATH, which
+ * takes away the ways the run user had to write them — but on one uid nothing
+ * is private from the agent. Only publishing from a repository the harness
  * owns, outside the agent's container, closes those.
  */
 

@@ -1549,7 +1549,7 @@ async function evidenceCommand(rest: string[]): Promise<void> {
 const PROJECT_USAGE =
   "usage: teploy-ship project set <repo> [--url <clone-url>] [--image <img>] [--network none|allowlist|open] [--memory-mb N] [--cpus N]\n" +
   "           [--egress-allow <host,.suffix,host:port>]  extra allowlist entries for this repo's runs\n" +
-  "           [--sandbox-user default|root]  default = non-root sandbox user with sudo; root only for suites that need it\n" +
+  "           [--sandbox-user default|root]  default = non-root sandbox user (no sudo); root only for suites that need it\n" +
   "           [--policy inherit|ignore|propose|auto] [--budget <usd>] [--test-command <cmd>] [--test-timeout-ms N]\n" +
   "           [--observe-service <svc>] [--label <text>]\n" +
   "           [--teploy-apps <app,app>]  Teploy app names Dash incidents attribute on; \"\" clears\n" +

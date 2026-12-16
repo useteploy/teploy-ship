@@ -23,9 +23,8 @@ FROM ${NODE_BASE}
 # leaving them out turns "tests: not run" into the common case.
 # python3-pytest: detection's `python3 -m pytest -q` must be runnable on the
 # stock images (fresh-machine F10; see sandbox-go/Dockerfile).
-# sudo: the sandbox user's way to root (below).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl git python3 python3-pytest build-essential sudo \
+      ca-certificates curl git python3 python3-pytest build-essential \
     && rm -rf /var/lib/apt/lists/*
 
 # Document and media tools a Node app shells out to. Fylun's PDF pipeline runs
@@ -40,22 +39,26 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # The sandbox user. teploy-sandbox runs every run as `ship` (uid 1000) unless
 # the project opts into root (`teploy-ship project set <repo> --sandbox-user
 # root`), the way GitHub Actions runners and devcontainers work: a suite whose
-# permission tests root would ignore (chmod 000, then expect EACCES) behaves,
-# and root is one passwordless `sudo` away. No USER line: the daemon picks the
+# permission tests root would ignore (chmod 000, then expect EACCES) behaves.
+# No USER line: the daemon picks the
 # user per run (`docker run --user`), and anything else that boots this image
 # keeps getting root exactly as before. /work is handed to the user here and
 # again by the daemon at create (warm volumes land as root).
-# `!fqdn`: without it sudo resolves the container's hostname on every call and,
-# on the default network-less tier, prints "unable to resolve host" each time.
+# The sandbox user has NO way to root (audit 2026-12; AUDIT_OPEN SHIP-02).
+# Until 2026-12 it had passwordless sudo, which made every in-container
+# defence of the credentialed git step decorative: the agent could replace
+# `git` or `sh` for the next exec, or read any process's environment. A suite
+# that genuinely needs root opts its project in instead (`--sandbox-user
+# root`). PATH puts the root-owned system directories FIRST, so the `sh` the
+# daemon's `docker exec` starts and the `git` Ship runs cannot be shadowed by
+# a file the agent drops into a directory it owns (GOPATH/bin, CARGO_HOME/bin);
+# the build fails if any directory ahead of /usr/bin is writable by the user.
 #
 # The node base image already owns uid 1000 as `node`; it is renamed rather
 # than a second account added, so uid 1000 stays the one non-root identity.
 RUN set -eux; \
     groupmod --new-name ship node; \
     usermod --login ship --home /home/ship --move-home node; \
-    printf 'Defaults !fqdn\nship ALL=(ALL) NOPASSWD:ALL\n' > /etc/sudoers.d/ship; \
-    chmod 0440 /etc/sudoers.d/ship; \
-    visudo -cf /etc/sudoers.d/ship; \
     mkdir -p /work; \
     chown ship:ship /work; \
     test "$(id -u ship)" = 1000
@@ -73,7 +76,7 @@ ENV COREPACK_HOME=/usr/local/share/corepack
 ARG PNPM_VERSION=10.26.1
 RUN corepack enable && corepack prepare "pnpm@${PNPM_VERSION}" --activate && pnpm -v \
     && chown -R ship:ship "${COREPACK_HOME}" \
-    && runuser -u ship -- sh -c 'pnpm -v && sudo -n true'
+    && runuser -u ship -- sh -c 'pnpm -v'
 
 # The declared harnesses, BAKED — never installed at run time. Same argument as
 # images/sandbox-go/Dockerfile: run-time installation needs sandbox egress, and
@@ -142,3 +145,8 @@ RUN PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install -g "@playwright/mcp@${PLAYWRI
     && playwright-mcp --version
 
 WORKDIR /work
+
+# The no-root invariant, checked against the FINAL image (every layer above
+# could have widened it): nothing ahead of /usr/bin on PATH is writable by the
+# sandbox user, and sudo is not installed.
+RUN runuser -u ship -- sh -c 'for d in $(printf %s "$PATH" | tr ":" " "); do case "$d" in /usr/bin|/bin) break ;; esac; if [ -w "$d" ]; then echo "PATH entry $d is writable by the sandbox user ahead of /usr/bin" >&2; exit 1; fi; done; if command -v sudo >/dev/null 2>&1; then echo "sudo must not be installed" >&2; exit 1; fi; test "$(command -v git)" = /usr/bin/git'
