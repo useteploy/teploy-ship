@@ -91,9 +91,10 @@ test("file: only the hash of a session id is written, mode 0600", async () => {
  * NULL, `revoked_at IS NULL` matches it. The live engine was exercised
  * separately (2026-12-15, throwaway PostgreSQL 16): this pins the shapes.
  */
-function nucleusRig(): { store: NucleusWebSessionStore; rows: () => Array<Record<string, unknown>>; sql: () => string[]; plant: (row: Record<string, unknown>) => void } {
+function nucleusRig(dialect: "nucleus" | "postgres" = "nucleus"): { store: NucleusWebSessionStore; rows: () => Array<Record<string, unknown>>; sql: () => string[]; plant: (row: Record<string, unknown>) => void; insert: (row: Record<string, unknown>) => Promise<void> } {
   const rows: Array<Record<string, unknown>> = [];
   const statements: string[] = [];
+  let unique = false;
   const notYetRevoked = (row: Record<string, unknown>): boolean => row.revoked_at === "" || row.revoked_at === null || row.revoked_at === undefined;
   const update = (which: Array<Record<string, unknown>>, at: unknown): number => {
     let n = 0;
@@ -109,7 +110,13 @@ function nucleusRig(): { store: NucleusWebSessionStore; rows: () => Array<Record
       statements.push(statement);
       const result = (affected: number, found: Array<Record<string, unknown>> = []) => ({ rows: found.map((r) => ({ ...r })), rowCount: affected });
       if (/^CREATE TABLE IF NOT EXISTS ship_web_sessions \(/.test(statement)) return result(0);
+      if (statement === "CREATE UNIQUE INDEX IF NOT EXISTS idx_ship_web_sessions_hash ON ship_web_sessions (session_hash)") {
+        if (new Set(rows.map((r) => r.session_hash)).size !== rows.length) throw new Error("could not create unique index: duplicate key");
+        unique = true;
+        return result(0);
+      }
       if (/^INSERT INTO ship_web_sessions \(session_hash, username, kind, created_at, expires_at, revoked_at\) VALUES \(\$1, \$2, \$3, \$4, \$5, \$6\)$/.test(statement)) {
+        if (unique && rows.some((r) => r.session_hash === params[0])) throw new Error("duplicate key value violates unique constraint");
         rows.push(Object.fromEntries(WEB_SESSION_COLUMNS.map((column, i) => [column, params[i]])));
         return result(1);
       }
@@ -142,10 +149,11 @@ function nucleusRig(): { store: NucleusWebSessionStore; rows: () => Array<Record
     async end() {},
   };
   return {
-    store: new NucleusWebSessionStore(new NucleusPgwire("postgres://fake", "web-sessions-test", { pool })),
+    store: new NucleusWebSessionStore(new NucleusPgwire("postgres://fake", "web-sessions-test", { pool, dialect })),
     rows: () => rows,
     sql: () => statements,
     plant: (row) => rows.push(row),
+    insert: (row) => pool.query(`INSERT INTO ship_web_sessions (${WEB_SESSION_COLUMNS.join(", ")}) VALUES ($1, $2, $3, $4, $5, $6)`, WEB_SESSION_COLUMNS.map((c) => row[c])).then(() => undefined),
   };
 }
 
@@ -181,4 +189,28 @@ test("nucleus: a row whose revoked_at is NULL — left by anything but this stor
   assert.equal(await store.verify(sid, at(3)), null);
   assert.equal(await store.revoke(sid, at(4)), undefined, "idempotent");
   assert.equal(await store.revokeUser("legacy", { now: at(5) }), 0, "nothing left to revoke, and the count says so");
+});
+
+test("review: on PostgreSQL the store keeps one row per session hash — a unique index, created once", async () => {
+  const rig = nucleusRig("postgres");
+  const { store } = rig;
+  const a = await store.create({ user: "ada", kind: "pw", lifetimeSeconds: 3600 }, T0);
+  await store.create({ user: "ada", kind: "pw", lifetimeSeconds: 3600 }, T0);
+  assert.equal(rig.sql().filter((s) => /^CREATE UNIQUE INDEX IF NOT EXISTS idx_ship_web_sessions_hash ON ship_web_sessions \(session_hash\)$/.test(s)).length, 1);
+  // A second row for a live session's hash is refused by the store itself.
+  const [row] = rig.rows();
+  await assert.rejects(
+    () => rig.insert({ ...row!, username: "mallory" }),
+    /unique/,
+  );
+  assert.equal((await store.verify(a.sid, at(1)))?.user, "ada");
+});
+
+test("review: a PostgreSQL table that already holds a duplicate hash fails closed rather than serving", async () => {
+  const rig = nucleusRig("postgres");
+  const sid = "AAAAAAAAAAAAAAAAAAAAAA";
+  const row = { session_hash: hashSessionId(sid), username: "ada", kind: "pw", created_at: T0.toISOString(), expires_at: at(HOUR).toISOString(), revoked_at: "" };
+  rig.plant(row);
+  rig.plant({ ...row, username: "mallory" });
+  await assert.rejects(() => rig.store.verify(sid, at(1)), /unique index/);
 });

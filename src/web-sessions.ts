@@ -289,13 +289,28 @@ export class NucleusWebSessionStore implements WebSessionStore {
           revoked_at TEXT
         )`,
       )
-      .then(() => undefined)
+      .then(() => this.#unique())
       // A failed ensure must not be cached (same reasoning as every store here).
       .catch((error: unknown) => {
         this.#ready = null;
         throw error;
       });
     return this.#ready;
+  }
+
+  /**
+   * One row per session hash, enforced by the store (review of the 2026-12
+   * audit fixes): verify() already refuses a hash with two rows, but a
+   * planted duplicate should not get in at all. On PostgreSQL — the
+   * production store — a unique index, and NOT best-effort: a table that
+   * already holds a duplicate cannot be indexed, and that is tampering to
+   * surface, so the store fails closed until it is cleaned. The Nucleus
+   * engine's index support is unproven (read-audit.ts), so that dialect keeps
+   * verify()'s refusal as its only guard.
+   */
+  async #unique(): Promise<void> {
+    if (this.#db.dialect !== "postgres") return;
+    await this.#db.query("CREATE UNIQUE INDEX IF NOT EXISTS idx_ship_web_sessions_hash ON ship_web_sessions (session_hash)");
   }
 
   async create(input: NewWebSession, now = new Date()): Promise<{ sid: string; session: WebSession }> {
