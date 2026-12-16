@@ -6,10 +6,13 @@
 # Nucleus runs as a teploy accessory (network alias `<app>-nucleus`, i.e.
 # ship-nucleus) so any machine can list/approve runs against it.
 #
-# No domain: `ingress: host` publishes the web process directly at
-# <server-ip>:7460 — the shape for a private/tailnet box. Gate the port
-# with your firewall (e.g. `ufw allow from 100.64.0.0/10 to any port 7460`
-# for Tailscale-only access).
+# No domain: `ingress: host` publishes the web process directly on :7460 —
+# the shape for a private/tailnet box. With no `bind:` teploy publishes on
+# EVERY interface, and Docker's DNAT bypasses ufw (a `ufw allow from
+# 100.64.0.0/10` rule does not gate it): the 2026-12 audit (S-1) found this
+# dashboard answering on the LAN in plain HTTP. Publish on the tailnet address
+# only (`bind: <tailnet-ip>`, set per box, not committed here) or on
+# 127.0.0.1 behind `tailscale serve` — docs/DEPLOY.md, "Dashboard exposure".
 #
 # Required secrets — set ONCE via `teploy secret set` from this directory
 # (never put values in this file):

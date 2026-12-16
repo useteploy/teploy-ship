@@ -114,6 +114,21 @@ Nucleus, the store Ship used before 2026-10-14, is still supported as a
 commented opt-in in the example; nothing new should start on it. The 2026-09-24 rerun deployed it with only the CHANGE lines edited
 and got a verified pull request from it.
 
+**Where the dashboard is published — decide now, before the first deploy.**
+The example sets `bind: 127.0.0.1`. Without a `bind:`, `ingress: host`
+publishes 7460 on EVERY interface, and a Docker-published port is **not**
+gated by an ordinary `ufw` rule. To reach the dashboard from your own
+machine, either
+
+- set `bind:` to the box's Tailscale address and open
+  `http://<that address>:7460` (plain HTTP inside WireGuard), or
+- keep loopback and run `tailscale serve --bg --https=443 http://127.0.0.1:7460`
+  on the box, then set `SHIP_PUBLIC_URL` to the `https://` URL it gives you
+  (HTTPS, `Secure` cookies).
+
+DEPLOY.md, "Dashboard exposure", has both in full, with the reboot caveat of
+binding a Tailscale address.
+
 ## 3. Set the secrets
 
 Never in `teploy.yml`. From the repo directory:
@@ -177,16 +192,10 @@ health-checks the web process (`/health` answers 503 until it can reach the
 store), and only then stops the old containers. Roughly two minutes on
 a first run, fifteen seconds after that.
 
-The dashboard is now at `http://<server>:7460`, and `ingress: host` publishes it
-**directly on that port with no TLS**. Firewall it:
-
-```sh
-ufw allow from 100.64.0.0/10 to any port 7460   # Tailscale-only, for example
-```
-
-Docker-published ports bypass ordinary `ufw` rules, so check from a client
-that should be refused that it is; `docs/DEPLOY.md` has the Docker-aware
-options.
+The dashboard is where `bind:` published it (step 2): `http://<server>:7460`
+is the server's Tailscale address, or the `https://` URL `tailscale serve`
+gave you. Check from a LAN client that `curl -m 5 http://<lan-ip>:7460/login`
+fails — the bind address, not a firewall rule, is what keeps the LAN out.
 
 ## 5. Give it something to do
 

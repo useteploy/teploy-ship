@@ -27,9 +27,21 @@ server: mybox
 user: root
 
 # One published web process, no domain, no Caddy — the private/tailnet shape.
-# Firewall the port (QUICKSTART step 4).
 ingress: host
 port: 7460
+# Where the port is published. NOT 0.0.0.0: the dashboard is plain HTTP, and a
+# Docker-published port bypasses an ordinary host firewall, so "every
+# interface" means the LAN can read the master token and session cookies.
+# Loopback by default; then either
+#   - serve it over Tailscale HTTPS from the box (recommended — TLS, Secure
+#     cookies, tailnet-only):
+#       tailscale serve --bg --https=443 http://127.0.0.1:7460
+#     and set SHIP_PUBLIC_URL=https://<box>.<tailnet>.ts.net (teploy secret set);
+#   - or CHANGE this to the box's Tailscale address (100.x.y.z) to publish on
+#     the tailnet only, over plain HTTP inside WireGuard.
+# docs/DEPLOY.md, "Dashboard exposure", has both, and the reboot caveat for
+# binding a Tailscale address.
+bind: 127.0.0.1
 
 # AMD64 only today — see docs/DEPLOY.md "Supported platforms and forges".
 platform: linux/amd64

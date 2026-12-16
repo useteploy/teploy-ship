@@ -185,8 +185,10 @@ teploy secret set SHIP_BOOTSTRAP_ADMIN_PASSWORD=<at least 8 characters>
 teploy deploy
 ```
 
-The dashboard is at `<server>:7460` (`ingress: host` — firewall it to
-your VPN/tailnet, e.g. `ufw allow from 100.64.0.0/10 to any port 7460`).
+The dashboard is at `<server>:7460` (`ingress: host`). It is plain HTTP and
+a Docker-published port is **not** gated by an ordinary `ufw` rule: set
+`bind:` so it is published on the tailnet address or on loopback behind
+`tailscale serve` — see [Dashboard exposure](#dashboard-exposure-tailnet-only).
 Log in with `SHIP_WEB_TOKEN` — or set the two bootstrap secrets below and
 let the first boot create a named admin — then add named accounts so people
 stop sharing it.
@@ -336,6 +338,49 @@ Role resolution order: a recognized `teploy_role` claim wins; otherwise
 groups are matched (admin > editor > viewer); otherwise the default role.
 SSO users are not stored locally — their role comes fresh from the IdP on
 every login, so manage them in your IdP.
+
+### Dashboard exposure (tailnet only)
+
+The dashboard is plain HTTP on :7460 and carries the master token, passwords
+and session cookies. With `ingress: host` and no `bind:`, teploy publishes it
+on **every** interface, and a Docker-published port is DNAT'd before an
+ordinary `ufw`/nftables INPUT rule sees it — a `ufw allow from 100.64.0.0/10`
+rule does **not** keep the LAN out (2026-12 audit, S-1). Pick one:
+
+1. **Tailscale HTTPS (recommended).** Publish on loopback and let Tailscale
+   terminate TLS for the tailnet:
+
+   ```yaml
+   # teploy.yml
+   ingress: host
+   port: 7460
+   bind: 127.0.0.1
+   ```
+
+   ```sh
+   # on the box, once (persists across reboots)
+   tailscale serve --bg --https=443 http://127.0.0.1:7460
+   teploy secret set SHIP_PUBLIC_URL=https://<box>.<tailnet>.ts.net
+   ```
+
+   `SHIP_PUBLIC_URL` being `https://` is what makes session cookies `Secure`.
+   Tailscale's HTTPS needs MagicDNS and HTTPS certificates enabled for the
+   tailnet. Anything that reached the old `http://<ip>:7460` (forge webhooks,
+   Dash's product switcher, scripts) must move to the new URL — or to the
+   docker-network alias `http://ship-web:7460` when it runs on the same box.
+
+2. **Tailnet address, plain HTTP.** `bind: <the box's 100.x.y.z>` publishes on
+   the tailnet only; the address works for every existing client. Caveat:
+   Docker refuses to start a container whose bind address does not exist yet,
+   so after a reboot where `tailscaled` comes up after `dockerd` the dashboard
+   stays down. Either order the units (`systemctl edit docker.service` →
+   `[Unit] After=tailscaled.service` `Wants=tailscaled.service`) or allow
+   non-local binds (`sysctl -w net.ipv4.ip_nonlocal_bind=1`, persisted in
+   `/etc/sysctl.d/`).
+
+`install.sh` does (2) when `--host` is a Tailscale address and (1)'s
+`bind: 127.0.0.1` otherwise; `--bind` overrides. Verify from a LAN machine
+that `curl -m 5 http://<lan-ip>:7460/login` fails.
 
 ### Self-hosted identity providers
 
