@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { cp, mkdtemp } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -1776,6 +1776,10 @@ test("SEAM: workspaceKey scopes the code index and the ```search action on a rep
 
 // ---------------------------------------------------------------- preview
 
+/** The operator's checkout: a preview pins its teploy.yml into each worktree. */
+const PREVIEW_APP = await mkdtemp(join(tmpdir(), "ship-durable-preview-"));
+await writeFile(join(PREVIEW_APP, "teploy.yml"), "app: api\nserver: operator-box\n");
+
 /**
  * A scripted `teploy` on the worker host. Records every argv so the tests can
  * assert what a preview did — and, more importantly, what it never did.
@@ -1791,8 +1795,13 @@ function scriptedTeploy(overrides: Record<string, { code: number; stdout: string
   const run = async (argv: string[]) => {
     calls.push(argv);
     // The preview fetches the branch into a worktree before it builds; those
-    // are git calls, and they succeed silently here.
-    if (argv[0] === "git") return { code: 0, stdout: "", stderr: "" };
+    // are git calls, and they succeed silently here. `worktree add` makes the
+    // directory the operator's config is pinned into.
+    if (argv[0] === "git") {
+      if (argv[3] === "worktree" && argv[4] === "add") await mkdir(argv[6]!, { recursive: true });
+      if (argv[3] === "worktree" && argv[4] === "remove") await rm(argv[6]!, { recursive: true, force: true });
+      return { code: 0, stdout: "", stderr: "" };
+    }
     const key = [argv[1], argv[2]?.startsWith("-") === false ? argv[2] : undefined].filter((a) => a !== undefined).join(" ");
     return table[key] ?? { code: 0, stdout: "", stderr: "" };
   };
@@ -1808,7 +1817,7 @@ test("SEAM: a preview run builds, deploys and links the URL on the pull request"
       model,
       executor: fixture.provider,
       workdir: ".",
-      preview: { dir: "/srv/app", run: teploy.run },
+      preview: { dir: PREVIEW_APP, run: teploy.run },
     });
     const store = new MemoryEventStore();
     const outcome = await executeRun({
@@ -1858,7 +1867,7 @@ test("SEAM: without input.preview no preview step is recorded — old logs repla
       workdir: ".",
       // Configured on the worker, and still must not fire unasked: step
       // presence is a function of the INPUT, never of which host ran it.
-      preview: { dir: "/srv/app", run: teploy.run },
+      preview: { dir: PREVIEW_APP, run: teploy.run },
     });
     const store = new MemoryEventStore();
     const outcome = await executeRun({
@@ -1887,7 +1896,7 @@ test("a preview that fails is reported on the PR and does NOT fail the run", asy
       model,
       executor: fixture.provider,
       workdir: ".",
-      preview: { dir: "/srv/app", run: teploy.run },
+      preview: { dir: PREVIEW_APP, run: teploy.run },
     });
     const store = new MemoryEventStore();
     const outcome = await executeRun({
@@ -4036,7 +4045,7 @@ test("P1-4: a worse service after a deploy records what it WOULD roll back, with
       model,
       executor: fixture.provider,
       workdir: ".",
-      preview: { dir: "/srv/app", run: teploy.run },
+      preview: { dir: PREVIEW_APP, run: teploy.run },
       telemetry: { url: "https://o.example.com", token: "tok", service: "api", repo: "owner/repo", fetch: observe.fetchStub },
     });
     const store = new MemoryEventStore();
@@ -4073,7 +4082,7 @@ test("P1-4: with autoDeploy on, recovery removes only the immutable preview", as
       model,
       executor: fixture.provider,
       workdir: ".",
-      preview: { dir: "/srv/app", run: teploy.run },
+      preview: { dir: PREVIEW_APP, run: teploy.run },
       telemetry: { url: "https://o.example.com", token: "tok", service: "api", repo: "owner/repo", fetch: observe.fetchStub },
     });
     const store = new MemoryEventStore();
@@ -4110,7 +4119,7 @@ test("P1-4: a healthy service, and a run that deployed nothing, both record a no
         model,
         executor: healthy.provider,
         workdir: ".",
-        preview: { dir: "/srv/app", run: teploy.run },
+        preview: { dir: PREVIEW_APP, run: teploy.run },
         telemetry: { url: "https://o.example.com", token: "tok", service: "api", repo: "owner/repo", fetch: observe.fetchStub },
       }),
       runId: "run-p14-healthy",
@@ -4157,7 +4166,11 @@ function fakePreviewRunner(branchToUrl: (branch: string) => string): { run: Comm
   const calls: string[][] = [];
   const run: CommandRunner = async (argv, opts) => {
     calls.push(argv);
-    if (argv[0] === "git") return { code: 0, stdout: "", stderr: "" };
+    if (argv[0] === "git") {
+      if (argv[3] === "worktree" && argv[4] === "add") await mkdir(argv[6]!, { recursive: true });
+      if (argv[3] === "worktree" && argv[4] === "remove") await rm(argv[6]!, { recursive: true, force: true });
+      return { code: 0, stdout: "", stderr: "" };
+    }
     if (argv[1] === "build") return { code: 0, stdout: `{"image":"img-ladder-1"}\n`, stderr: "" };
     if (argv[1] === "preview" && argv[2] === "deploy") {
       return { code: 0, stdout: `Preview deployed: ${branchToUrl(argv[3] ?? "")}\n`, stderr: "" };
@@ -4232,7 +4245,7 @@ test("C4: a fully-verified trivial change merges under the ladder, and every run
         model,
         executor: fixture.provider,
         workdir: ".",
-        preview: { dir: "/srv/preview", run: fakePreviewRunner((b) => `https://preview-${b.replace(/\//g, "-")}.site.example.com`).run },
+        preview: { dir: PREVIEW_APP, run: fakePreviewRunner((b) => `https://preview-${b.replace(/\//g, "-")}.site.example.com`).run },
         telemetry: queueTelemetry([{ requests: 100, errors: 1, p95: 40 }, { requests: 100, errors: 1, p95: 40 }]),
         ladder: { sleep: async () => {} },
       }),
@@ -4315,7 +4328,7 @@ test("L4: a worse observe window tears the preview down and holds the merge", as
         model,
         executor: fixture.provider,
         workdir: ".",
-        preview: { dir: "/srv/preview", run: preview.run },
+        preview: { dir: PREVIEW_APP, run: preview.run },
         // Error rate 1% -> 8%: far past the one-point threshold.
         telemetry: queueTelemetry([{ requests: 100, errors: 1, p95: 40 }, { requests: 100, errors: 8, p95: 40 }]),
         ladder: { sleep: async () => {} },
@@ -4357,7 +4370,7 @@ test("C4: a normal change merges only at auto_normal — the class is read, not 
         model,
         executor: fixture.provider,
         workdir: ".",
-        preview: { dir: "/srv/preview", run: fakePreviewRunner((b) => `https://preview-${b.replace(/\//g, "-")}.site.example.com`).run },
+        preview: { dir: PREVIEW_APP, run: fakePreviewRunner((b) => `https://preview-${b.replace(/\//g, "-")}.site.example.com`).run },
         telemetry: queueTelemetry([{ requests: 100, errors: 1, p95: 40 }, { requests: 100, errors: 1, p95: 40 }]),
         ladder: { sleep: async () => {} },
       }),
@@ -4395,7 +4408,7 @@ test("C4: auto_trivial holds a normal change — authority semantics, not a bigg
         model,
         executor: fixture.provider,
         workdir: ".",
-        preview: { dir: "/srv/preview", run: fakePreviewRunner((b) => `https://preview-${b.replace(/\//g, "-")}.site.example.com`).run },
+        preview: { dir: PREVIEW_APP, run: fakePreviewRunner((b) => `https://preview-${b.replace(/\//g, "-")}.site.example.com`).run },
         telemetry: queueTelemetry([{ requests: 100, errors: 1, p95: 40 }, { requests: 100, errors: 1, p95: 40 }]),
         ladder: { sleep: async () => {} },
       }),
