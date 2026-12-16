@@ -23,6 +23,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
+import { lstat, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { assertGitSafe } from "./git.js";
 import { MAX_EGRESS_ALLOW_ENTRIES, normalizeEgressAllow } from "./egress.js";
@@ -365,6 +366,8 @@ export async function deployPreview(target: PreviewTarget, branch: string, revis
     const checkout = await run(["git", "-C", cwd, "worktree", "add", "--detach", tree, revision ?? ref], { cwd, timeoutMs: 120_000 });
     if (checkout.code !== 0) return { kind: "failed", reason: `could not create a preview worktree: ${tail(checkout.stderr || checkout.stdout)}` };
     added = true;
+    const pinned = await pinPreviewConfig(cwd, tree, target.destination);
+    if (pinned !== undefined) return { kind: "failed", reason: pinned };
     // Different revisions never share a preview slot: recovering an earlier
     // run must not tear down a later revision's preview.
     const previewBranch = revision ? `ship-${createHash("sha256").update(branch + "\0" + revision).digest("hex").slice(0,40)}` : branch;
@@ -374,6 +377,68 @@ export async function deployPreview(target: PreviewTarget, branch: string, revis
     if (added) await run(["git", "-C", cwd, "worktree", "remove", "--force", tree], { cwd, timeoutMs: 60_000 });
     await run(["git", "-C", cwd, "update-ref", "-d", ref], { cwd, timeoutMs: 60_000 });
   }
+}
+
+/** A teploy config file name at a project root: base (`teploy.yml`) or a destination overlay (`teploy.<dest>.yml`). */
+const TEPLOY_CONFIG = /^teploy(?:\.[^/]+)?\.(?:yml|yaml|toml)$/i;
+const CONFIG_EXTS = [".yml", ".yaml", ".toml"] as const;
+
+/**
+ * Replace the worktree's teploy config with the operator's (review of the
+ * 2026-12 audit fixes).
+ *
+ * `teploy build` and `teploy preview deploy` read `teploy.yml` (and with
+ * `-d <dest>`, `teploy.<dest>.yml`) from their working directory — and that
+ * directory is a checkout of the AGENT's branch. So the agent chose the
+ * server, the SSH user, the app name, host-bind volumes, published ports and
+ * the notify webhook that the worker's own SSH identity then acted on. The
+ * target is operator config: every `teploy.*.{yml,yaml,toml}` at the
+ * worktree's root is deleted, and the operator checkout's own base file(s)
+ * and the configured destination overlay are copied in. What the branch
+ * contributes is its build context and Dockerfile, nothing that says where
+ * or how it is deployed. A change the agent made to teploy.yml is therefore
+ * not previewed — the price of the target not being the agent's to choose.
+ *
+ * Returns a refusal reason, or undefined when the config is in place.
+ */
+export async function pinPreviewConfig(operatorDir: string, tree: string, destination?: string): Promise<string | undefined> {
+  if (destination !== undefined && !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(destination)) {
+    return `SHIP_PREVIEW_DESTINATION ${JSON.stringify(destination)} is not a plain destination name`;
+  }
+  const wanted = [
+    ...CONFIG_EXTS.map((ext) => `teploy${ext}`),
+    ...(destination !== undefined ? CONFIG_EXTS.map((ext) => `teploy.${destination}${ext}`) : []),
+  ];
+  const trusted = new Map<string, Buffer>();
+  for (const name of wanted) {
+    try {
+      trusted.set(name, await readFile(join(operatorDir, name)));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        return `could not read ${name} from the preview checkout (${operatorDir}): ${error instanceof Error ? error.message : String(error)}`;
+      }
+    }
+  }
+  if (!CONFIG_EXTS.some((ext) => trusted.has(`teploy${ext}`))) {
+    return `the preview checkout (${operatorDir}) has no teploy.yml of its own; a preview is deployed with the operator's config, never the branch's`;
+  }
+  if (destination !== undefined && !CONFIG_EXTS.some((ext) => trusted.has(`teploy.${destination}${ext}`))) {
+    return `the preview checkout (${operatorDir}) has no teploy.${destination}.yml for SHIP_PREVIEW_DESTINATION`;
+  }
+  try {
+    for (const name of await readdir(tree)) {
+      // A directory or symlink by that name is removed the same way: never followed.
+      if (TEPLOY_CONFIG.test(name)) await rm(join(tree, name), { recursive: true, force: true });
+    }
+    for (const [name, data] of trusted) {
+      // "wx": the name was just cleared, so anything there now is a race — refuse it.
+      await writeFile(join(tree, name), data, { flag: "wx", mode: 0o644 });
+      if (!(await lstat(join(tree, name))).isFile()) throw new Error(`${name} is not a regular file after writing`);
+    }
+  } catch (error) {
+    return `could not put the operator's teploy config into the preview worktree: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  return undefined;
 }
 
 /** The three CLI calls, once the branch is checked out at `tree`. */
@@ -388,8 +453,9 @@ async function buildAndDeploy(opts: {
 }): Promise<PreviewOutcome> {
   const { run, bin, dest, timeoutMs, branch, target } = opts;
   // Every teploy call runs in the WORKTREE, not the operator's directory:
-  // build takes its source and its version from here, and preview deploy reads
-  // the same teploy.yml.
+  // build takes its source and its version from here. The teploy.yml it and
+  // preview deploy read here is the operator's (pinPreviewConfig), not the
+  // branch's.
   const cwd = opts.tree;
 
   // Route options only when configured: the default argv is exactly what it
