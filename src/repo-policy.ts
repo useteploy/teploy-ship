@@ -100,6 +100,8 @@ export interface RepoPolicyConfig {
   /** Raw SHIP_GIT_TOKENS value: JSON of origin -> token. */
   originTokens?: string;
   gitToken?: string;
+  /** Raw SHIP_GIT_TOKEN_ORIGIN: the ONE origin SHIP_GIT_TOKEN may be sent to (audit 2026-12, S-5). */
+  gitTokenOrigin?: string;
   githubToken?: string;
   /**
    * Clone URLs of the deployment's project records (projects.ts). Each is an
@@ -113,8 +115,26 @@ export function policyFromEnv(env: NodeJS.ProcessEnv = process.env): RepoPolicyC
     ...(env.SHIP_REPO_ALLOWLIST !== undefined ? { allowlist: env.SHIP_REPO_ALLOWLIST } : {}),
     ...(env.SHIP_GIT_TOKENS !== undefined ? { originTokens: env.SHIP_GIT_TOKENS } : {}),
     ...(env.SHIP_GIT_TOKEN !== undefined ? { gitToken: env.SHIP_GIT_TOKEN } : {}),
+    ...(env.SHIP_GIT_TOKEN_ORIGIN !== undefined ? { gitTokenOrigin: env.SHIP_GIT_TOKEN_ORIGIN } : {}),
     ...(env.SHIP_GITHUB_TOKEN !== undefined ? { githubToken: env.SHIP_GITHUB_TOKEN } : {}),
   };
+}
+
+/**
+ * The origin a credential setting names: `scheme://host[:port]`, lowercased,
+ * without a trailing slash. Undefined when unset. Null when set to anything
+ * else — a path, a query, no scheme — because a typo must not quietly unbind
+ * a token: the caller treats null as "bound to nothing".
+ */
+export function parseCredentialOrigin(raw: string | undefined): string | undefined | null {
+  if (raw === undefined || raw.trim() === "") return undefined;
+  try {
+    const url = new URL(raw.trim());
+    if ((url.protocol !== "http:" && url.protocol !== "https:") || url.pathname.replace(/\/+$/, "") !== "" || url.search !== "" || url.hash !== "") return null;
+    return `${url.protocol}//${url.host}`.toLowerCase();
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -157,7 +177,10 @@ export function parseOriginTokens(raw: string | undefined): Record<string, strin
  * The ONE case that still needs an explicit answer is the origin-less
  * SHIP_GIT_TOKEN, because that credential has no host attached — it goes
  * wherever the URL says, which is precisely the token-exfiltration path. A
- * deployment using only that token must say where it may be sent.
+ * deployment using only that token must say where it may be sent:
+ * SHIP_REPO_ALLOWLIST for each origin it may reach, or SHIP_GIT_TOKEN_ORIGIN
+ * to bind it to one — which, being a statement about one origin, seeds the
+ * allowlist exactly like a per-origin credential does.
  */
 export function effectiveAllowlist(config: RepoPolicyConfig): RepoAllowEntry[] {
   const declared = parseAllowlist(config.allowlist);
@@ -168,6 +191,8 @@ export function effectiveAllowlist(config: RepoPolicyConfig): RepoAllowEntry[] {
     if (entry.repo !== undefined) declared.push(entry);
   }
   const implied: RepoAllowEntry[] = Object.keys(parseOriginTokens(config.originTokens)).map((origin) => ({ origin }));
+  const bound = parseCredentialOrigin(config.gitTokenOrigin);
+  if (bound !== undefined && bound !== null) implied.push({ origin: bound });
   const seen = new Set(declared.map((e) => `${e.origin}|${e.owner ?? ""}|${e.repo ?? ""}`));
   for (const entry of implied) {
     const key = `${entry.origin}||`;
@@ -252,6 +277,12 @@ function assertRepoAllowedDecision(
  *
  * Order: exact origin in SHIP_GIT_TOKENS, then SHIP_GITHUB_TOKEN for github.com,
  * then the generic SHIP_GIT_TOKEN.
+ *
+ * The generic token went to EVERY allowlisted origin (audit 2026-12, S-5): a
+ * run on an allowed second forge was handed the first forge's token.
+ * SHIP_GIT_TOKEN_ORIGIN binds it to one origin; bound, it is refused everywhere
+ * else. Unbound, behaviour is unchanged — an existing deployment keeps working,
+ * and the error below names the two ways to fix it.
  */
 export function credentialFor(ref: RepoRef, config: RepoPolicyConfig): string {
   if (ref.base === "file://") return "";
@@ -268,5 +299,21 @@ export function credentialFor(ref: RepoRef, config: RepoPolicyConfig): string {
   if (ref.kind === "github" && config.githubToken !== undefined && config.githubToken !== "") {
     return config.githubToken;
   }
-  return config.gitToken ?? "";
+  if (config.gitToken === undefined || config.gitToken === "") return "";
+  const bound = parseCredentialOrigin(config.gitTokenOrigin);
+  if (bound === undefined) return config.gitToken;
+  const repo = `${ref.base}/${ref.owner}/${ref.repo}`;
+  if (bound === null) {
+    throw new RepoNotAllowedError(
+      repo,
+      "SHIP_GIT_TOKEN_ORIGIN is not an origin (scheme://host[:port]), so SHIP_GIT_TOKEN is bound to nothing and is sent nowhere. " +
+        "Fix it, or unset it to send the token to every allowlisted origin.",
+    );
+  }
+  if (bound === ref.base.toLowerCase()) return config.gitToken;
+  throw new RepoNotAllowedError(
+    repo,
+    `SHIP_GIT_TOKEN is bound to ${bound} (SHIP_GIT_TOKEN_ORIGIN) — refusing to send it to another origin. ` +
+      `Give ${ref.base} its own credential in SHIP_GIT_TOKENS, or unset SHIP_GIT_TOKEN_ORIGIN to send the token to every allowlisted origin.`,
+  );
 }

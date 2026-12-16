@@ -8,7 +8,9 @@ import {
   effectiveAllowlist,
   isAllowed,
   parseAllowlist,
+  parseCredentialOrigin,
   parseOriginTokens,
+  policyFromEnv,
 } from "./repo-policy.js";
 import { parseRepoUrl } from "./git.js";
 
@@ -174,4 +176,56 @@ test("effectiveAllowlist merges declared and implied entries without duplicating
   // The declared owner-scoped entry survives; the credential adds the origins.
   assert.ok(entries.some((e) => e.origin === "https://github.com" && e.owner === "useteploy"));
   assert.ok(entries.some((e) => e.origin === "https://git.example.com" && e.owner === undefined));
+});
+
+// ── S-5 (audit 2026-12): the generic token's origin ───────────────────────
+
+const FORGE = "https://git.example.com";
+const OTHER = "https://gitlab.example.com";
+
+test("S-5 control: unbound, the generic token still goes to every allowlisted origin", () => {
+  const config = { gitToken: "forge-token", allowlist: `${FORGE},${OTHER}` };
+  assert.equal(credentialFor(parseRepoUrl(`${FORGE}/a/b`), config), "forge-token");
+  assert.equal(credentialFor(parseRepoUrl(`${OTHER}/a/b`), config), "forge-token", "the other forge is handed the first forge's token");
+});
+
+test("S-5: a token bound to one origin is refused everywhere else, and the refusal names both fixes", () => {
+  const config = { gitToken: "forge-token", gitTokenOrigin: `${FORGE}/`, allowlist: `${FORGE},${OTHER}` };
+  assert.equal(credentialFor(parseRepoUrl(`${FORGE}/a/b`), config), "forge-token", "its own origin, trailing slash and all");
+  assert.throws(() => credentialFor(parseRepoUrl(`${OTHER}/a/b`), config), (error: unknown) => {
+    assert.ok(error instanceof RepoNotAllowedError);
+    assert.match(error.message, /bound to https:\/\/git\.example\.com/);
+    assert.match(error.message, /SHIP_GIT_TOKENS/);
+    assert.match(error.message, /unset SHIP_GIT_TOKEN_ORIGIN/);
+    assert.equal(error.message.includes("forge-token"), false, "the refusal never repeats the token");
+    return true;
+  });
+  // An origin with a credential of its own is not affected by the binding.
+  assert.equal(credentialFor(parseRepoUrl(`${OTHER}/a/b`), { ...config, originTokens: JSON.stringify({ [OTHER]: "other" }) }), "other");
+  // Nor is GitHub's own token.
+  assert.equal(credentialFor(parseRepoUrl(OURS), { gitToken: "generic", gitTokenOrigin: FORGE, githubToken: "gh", allowlist: "https://github.com" }), "gh");
+});
+
+test("S-5: a bound token allows its own origin, like a per-origin credential — no second variable to set", () => {
+  const config = { gitToken: "forge-token", gitTokenOrigin: FORGE };
+  assert.equal(assertRepoAllowed(`${FORGE}/a/b`, { trust: "external", config }).repo, "b");
+  assert.throws(() => assertRepoAllowed(`${OTHER}/a/b`, { trust: "external", config }), RepoNotAllowedError, "and no other");
+});
+
+test("S-5: a malformed binding fails closed — the token is bound to nothing, never to everything", () => {
+  for (const bad of ["git.example.com", "https://git.example.com/team", "ftp://git.example.com", "https://git.example.com?x=1"]) {
+    const config = { gitToken: "forge-token", gitTokenOrigin: bad, allowlist: `${FORGE},${OTHER}` };
+    assert.equal(parseCredentialOrigin(bad), null, bad);
+    assert.throws(() => credentialFor(parseRepoUrl(`${FORGE}/a/b`), config), /is not an origin/, `${bad}: its own origin included`);
+    assert.throws(() => credentialFor(parseRepoUrl(`${OTHER}/a/b`), config), /is not an origin/, bad);
+  }
+  // Unset, empty and whitespace are all "unbound".
+  assert.equal(parseCredentialOrigin(undefined), undefined);
+  assert.equal(parseCredentialOrigin("  "), undefined);
+  assert.equal(credentialFor(parseRepoUrl(`${FORGE}/a/b`), { gitToken: "forge-token", gitTokenOrigin: "  " }), "forge-token");
+});
+
+test("S-5: policyFromEnv carries SHIP_GIT_TOKEN_ORIGIN", () => {
+  assert.deepEqual(policyFromEnv({ SHIP_GIT_TOKEN: "t", SHIP_GIT_TOKEN_ORIGIN: FORGE }), { gitToken: "t", gitTokenOrigin: FORGE });
+  assert.equal("gitTokenOrigin" in policyFromEnv({ SHIP_GIT_TOKEN: "t" }), false);
 });

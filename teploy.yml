@@ -40,7 +40,8 @@
 # credential AND the origins Ship may clone, so there is nothing else to set:
 #   SHIP_GIT_TOKENS={"https://github.com":"ghp_…"}
 # The single-token SHIP_GIT_TOKEN still works, but because it has no host
-# attached it also needs SHIP_REPO_ALLOWLIST to say where it may be sent —
+# attached it also needs SHIP_REPO_ALLOWLIST to say where it may be sent (or
+# SHIP_GIT_TOKEN_ORIGIN=https://one.forge to bind it to that one forge) —
 # otherwise a repository URL arriving from a webhook, a Slack message, or an
 # issue body is refused rather than being handed the token. Adding a repo on
 # the dashboard's Projects page allows it too (the allowlist is the union);
