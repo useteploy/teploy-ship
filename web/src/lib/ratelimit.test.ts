@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { checkRateLimit, clearRateLimit, clientKey, resetRateLimits, withVerifySlot } from "./ratelimit.server.js";
+import { checkRateLimit, clearRateLimit, clientKey, pendingDelay, resetRateLimits, storedHits, withVerifySlot } from "./ratelimit.server.js";
 
 const cfg = { limit: 3, windowMs: 60_000, lockoutMs: 120_000, maxConcurrent: 2 };
 
@@ -108,4 +108,20 @@ test("forwarded client addresses are only believed behind a declared proxy", () 
   // An undeclared proxy means the header is attacker-chosen, so it can neither
   // identify anyone nor be allowed to lock anyone out.
   assert.deepEqual(clientKey(request, false), { key: "ip:unidentified", lockable: false });
+});
+
+test("review: a flood on a key that never locks stores a bounded number of hits, and still pays the full delay", () => {
+  resetRateLimits();
+  const key = "ip:unidentified";
+  let last = checkRateLimit(key, 0, cfg, false);
+  for (let i = 1; i < 50_000; i++) last = checkRateLimit(key, i % 1000, cfg, false);
+  assert.ok(storedHits(key) <= cfg.limit + 5, `stored ${storedHits(key)} hits for one key`);
+  assert.equal(last.delayMs, 5000, "the count past the limit is kept up to where the delay saturates");
+  assert.equal(pendingDelay(key, 1000, cfg), 5000);
+  // The window still expires them.
+  assert.equal(pendingDelay(key, 1000 + cfg.windowMs, cfg), 0);
+  // A key just over the limit is counted exactly.
+  resetRateLimits();
+  for (let i = 0; i < cfg.limit + 2; i++) last = checkRateLimit("user:x", 0, cfg, false);
+  assert.equal(last.delayMs, 1000, "two past the limit: 250 * 2^2");
 });

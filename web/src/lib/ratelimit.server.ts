@@ -39,7 +39,17 @@
  */
 
 interface Bucket {
-  /** Attempt timestamps within the window. */
+  /**
+   * Attempt timestamps within the window, oldest first, and never more than
+   * `limit + DELAY_STEPS` of them (review of the 2026-12 audit fixes): a
+   * flood on a key that never locks — the shared unidentified-client bucket,
+   * a username, the process-wide failures — used to keep one number per
+   * attempt for the whole window, so the bucket grew with the flood and every
+   * attempt paid a filter over all of it. The most recent ones are the last to
+   * expire, so keeping only those still gives the exact count past the limit
+   * up to the point where the delay stops growing — past it, more precision
+   * would change nothing.
+   */
   hits: number[];
   /** Set while a lockout is in force. */
   lockedUntil?: number;
@@ -100,6 +110,8 @@ export function checkRateLimit(
   }
   bucket.hits = bucket.hits.filter((t) => now - t < config.windowMs);
   bucket.hits.push(now);
+  const cap = config.limit + DELAY_STEPS;
+  if (bucket.hits.length > cap) bucket.hits.splice(0, bucket.hits.length - cap);
   if (bucket.hits.length > config.limit) {
     if (lockable) {
       bucket.lockedUntil = now + config.lockoutMs;
@@ -123,9 +135,12 @@ export function checkRateLimit(
   return { allowed: true };
 }
 
+/** Excess attempts past which the delay no longer grows (250 ms doubling, capped at 5 s). */
+export const DELAY_STEPS = 5;
+
 /** Over the limit but not lockable: the delay the `over`-th excess attempt pays. Capped, so a flood cannot pin requests open either. */
 function delayFor(over: number): number {
-  return Math.min(250 * 2 ** Math.min(over, 5), 5000);
+  return Math.min(250 * 2 ** Math.min(over, DELAY_STEPS), 5000);
 }
 
 /**
@@ -143,6 +158,11 @@ export function pendingDelay(key: string, now = Date.now(), config: RateLimitCon
 /** A successful login clears the key, so a legitimate user is never punished for typos. */
 export function clearRateLimit(key: string): void {
   buckets.delete(key);
+}
+
+/** Test seam: how many attempt timestamps `key` holds. */
+export function storedHits(key: string): number {
+  return buckets.get(key)?.hits.length ?? 0;
 }
 
 /** Test seam. */
