@@ -62,3 +62,25 @@ test("secretEnvNames scrubs secret-shaped names, keeps working env", () => {
     assert.ok(!names.includes(kept), `${kept} must survive`);
   }
 });
+
+test("secretEnvNames covers the names the 2026-11-14 survey found leaking to a local executor", () => {
+  const names = secretEnvNames({
+    SHIP_GIT_TOKENS: '{"https://github.com":"x"}',
+    PGPASSWORD: "x",
+    SHIP_SLACK_WEBHOOK_URL: "https://hooks.slack.test/T/B/x",
+    SHIP_NOTIFY_URL: "https://notify.test/x",
+    AI_GATEWAY_URL: "http://user:pass@gateway.test:8089",
+    HTTPS_PROXY: "http://u:p@proxy.test:3128",
+    TEPLOY_TS_AUTHKEY: "x",
+    SENTRY_DSN: "x",
+    // Kept: a URL with no userinfo is not a credential.
+    OBSERVE_ENDPOINT: "http://observe.test:3000",
+    SHIP_SANDBOX_URL: "http://sandbox.test:7439",
+  });
+  for (const expected of ["SHIP_GIT_TOKENS", "PGPASSWORD", "SHIP_SLACK_WEBHOOK_URL", "SHIP_NOTIFY_URL", "AI_GATEWAY_URL", "HTTPS_PROXY", "TEPLOY_TS_AUTHKEY", "SENTRY_DSN"]) {
+    assert.ok(names.includes(expected), `${expected} must be scrubbed`);
+  }
+  for (const kept of ["OBSERVE_ENDPOINT", "SHIP_SANDBOX_URL"]) {
+    assert.ok(!names.includes(kept), `${kept} must survive`);
+  }
+});

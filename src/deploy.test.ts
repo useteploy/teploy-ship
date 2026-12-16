@@ -541,3 +541,59 @@ test("previewEgressAllow: the tailnet suffix for a declared preview, main's host
   assert.deepEqual(withPreviewEgress(full, { preview: {} }, env), full);
   assert.equal(withPreviewEgress(undefined, undefined, env), undefined);
 });
+
+// ── The preview environment (audit 2026-12; SHIP-02 survey, hostRunner row) ──
+
+test("previewEnv passes what teploy needs to reach the target and nothing credential-shaped", async () => {
+  const { previewEnv } = await import("./deploy.js");
+  const env = previewEnv({
+    PATH: "/usr/bin:/bin",
+    HOME: "/home/node",
+    LC_ALL: "C.UTF-8",
+    SSH_AUTH_SOCK: "/tmp/agent.sock",
+    TEPLOY_SSH_KEY: "/home/node/.ssh/id_ed25519",
+    HTTPS_PROXY: "http://user:pass@proxy.test:3128",
+    // Worker secrets a model-authored teploy.yml or Dockerfile must not reach.
+    SHIP_GIT_TOKEN: "forge-token",
+    SHIP_GIT_TOKENS: '{"https://forge.test":"x"}',
+    AI_GATEWAY_KEY: "model-key",
+    ANTHROPIC_API_KEY: "model-key",
+    PGPASSWORD: "db",
+    SHIP_CONFIG_KEY: "sealing-key",
+    SHIP_WEB_TOKEN: "admin",
+    NUCLEUS_URL: "postgres://ship@db:5432/ship",
+    TEPLOY_TRIGGER_API_TOKEN: "x",
+    SOMETHING_NEW_LATER: "unknown names are excluded by default",
+  });
+  assert.deepEqual(Object.keys(env).sort(), ["HOME", "LC_ALL", "PATH", "SSH_AUTH_SOCK", "TEPLOY_SSH_KEY"]);
+});
+
+test("every preview command that runs on the agent's branch uses the allowlisted runner — deploy, rollback, destroy and the sweep alike", async () => {
+  // A seam test: four call sites copy the same decision ("this checkout is the
+  // agent's, so the child gets previewEnv, not the worker's environment"), and
+  // the one that regresses is the one nobody re-reads. rollbackDeploy was that
+  // one on 2026-12-15: it still read `hostRunner()`.
+  const { readFile } = await import("node:fs/promises");
+  // Read from src/: the test runs from dist/ (pnpm test), the source does not move.
+  const source = await readFile(new URL("../src/deploy.ts", import.meta.url), "utf8");
+  for (const name of ["deployPreview", "rollbackDeploy", "destroyPreview", "sweepStalePreviewCheckouts"]) {
+    const start = source.indexOf(`export async function ${name}(`);
+    assert.ok(start !== -1, `${name} exists`);
+    // The function's head, up to its first blank line: where the runner is chosen.
+    const head = source.slice(start, source.indexOf("\n}\n", start));
+    assert.match(head, /previewRunner\(\)/, `${name} builds its runner from the allowlisted environment`);
+    assert.doesNotMatch(head, /(?<!preview)hostRunner\(\)/, `${name} never hands a child the worker's environment`);
+  }
+  // And the allowlist is the only way in: hostRunner with no env stays the
+  // trusted-checkout runner (delivery against the operator's own working copy).
+  assert.match(source, /export function previewRunner\([\s\S]{0,200}hostRunner\(\{ env: previewEnv\(source\) \}\)/);
+});
+
+test("previewRunner really runs the child with the allowlisted environment", async () => {
+  const { previewRunner } = await import("./deploy.js");
+  const run = previewRunner({ PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: "/tmp", SHIP_GIT_TOKEN: "must-not-appear", AI_GATEWAY_KEY: "nor-this" });
+  const result = await run(["env"], { cwd: process.cwd(), timeoutMs: 10_000 });
+  assert.equal(result.code, 0);
+  assert.doesNotMatch(result.stdout, /must-not-appear|nor-this|SHIP_GIT_TOKEN|AI_GATEWAY_KEY/);
+  assert.match(result.stdout, /^HOME=\/tmp$/m);
+});

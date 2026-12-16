@@ -26,6 +26,7 @@ import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { assertGitSafe } from "./git.js";
 import { MAX_EGRESS_ALLOW_ENTRIES, normalizeEgressAllow } from "./egress.js";
+import { urlCarriesCredential } from "./guard.js";
 
 /** A preview attempt's leftovers: the UUID that named its ref and worktree. */
 export interface PreviewLeftover {
@@ -69,7 +70,7 @@ export async function sweepStalePreviewCheckouts(
   target: Pick<PreviewTarget, "dir" | "timeoutMs">,
   options: { olderThanMs?: number; now?: () => number } = {},
 ): Promise<PreviewSweep> {
-  const run = hostRunner();
+  const run = previewRunner();
   const cwd = target.dir;
   const olderThanMs = options.olderThanMs ?? 6 * 60 * 60 * 1000;
   const nowMs = options.now?.() ?? Date.now();
@@ -208,15 +209,72 @@ export interface PreviewTarget {
   run?: CommandRunner;
 }
 
-/** The default runner: argv through execFile, never a shell. */
-export function hostRunner(): CommandRunner {
+/**
+ * Variables a preview's `git` and `teploy` calls may see (audit 2026-12; the
+ * SHIP-02 survey's `hostRunner` row).
+ *
+ * A preview builds and deploys the AGENT's branch: the worktree's teploy.yml,
+ * Dockerfile and build context are model-authored, and `teploy` acts on them
+ * from the worker host. That process used to inherit the worker's whole
+ * environment — the forge tokens, the model keys, PGPASSWORD, SHIP_CONFIG_KEY —
+ * so anything the branch's config could make it run or send carried them.
+ * Now it gets what `teploy` and `git` need to reach the target over SSH and
+ * nothing else: an allowlist, so a credential added to the worker later is
+ * excluded without anyone remembering to exclude it.
+ */
+const PREVIEW_ENV_NAMES = new Set([
+  "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "TZ", "TMPDIR", "TERM",
+  "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
+  // The SSH agent and teploy's own connection settings: how it reaches the target.
+  "SSH_AUTH_SOCK", "TEPLOY_SSH_KEY", "TEPLOY_SSH_STRICT", "TEPLOY_HOST", "TEPLOY_USER", "TEPLOY_STRICT_ENV", "TEPLOY_ACTOR",
+  // A docker client pointed somewhere other than the local socket, and TLS trust.
+  "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY",
+  "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+]);
+
+/**
+ * The environment a preview command runs with: PREVIEW_ENV_NAMES and LC_*,
+ * and nothing else. The allowlist is by NAME, so the secret-NAME pattern is
+ * not applied on top of it: it would drop the two entries a preview needs to
+ * reach its target (SSH_AUTH_SOCK matches `_AUTH_`, TEPLOY_SSH_KEY `_KEY`) —
+ * a socket path and a file path, not credentials. What is checked on every
+ * kept value is the one credential an allowlisted name can carry: a URL with
+ * userinfo (a proxy setting).
+ */
+export function previewEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries(source)) {
+    if (value === undefined) continue;
+    if (!PREVIEW_ENV_NAMES.has(name) && !name.startsWith("LC_")) continue;
+    if (urlCarriesCredential(value)) continue;
+    env[name] = value;
+  }
+  return env;
+}
+
+/**
+ * The runner for every preview command (deploy, destroy, sweep): hostRunner
+ * with the allowlisted environment above, never the worker's own.
+ */
+export function previewRunner(source: NodeJS.ProcessEnv = process.env): CommandRunner {
+  return hostRunner({ env: previewEnv(source) });
+}
+
+/**
+ * The default runner: argv through execFile, never a shell. With no `env`
+ * the child inherits this process's environment — right for trusted delivery
+ * from the operator's own checkout, wrong for anything that touches the
+ * agent's branch (use previewRunner).
+ */
+export function hostRunner(options: { env?: NodeJS.ProcessEnv } = {}): CommandRunner {
   return (argv, opts) =>
     new Promise<CommandResult>((resolve) => {
       const [bin, ...args] = argv;
       execFile(
         bin!,
         args,
-        { cwd: opts.cwd, timeout: opts.timeoutMs, maxBuffer: 8 * 1024 * 1024 },
+        { cwd: opts.cwd, timeout: opts.timeoutMs, maxBuffer: 8 * 1024 * 1024, ...(options.env !== undefined ? { env: options.env } : {}) },
         (error, stdout, stderr) => {
           const code = error === null ? 0 : typeof (error as { code?: unknown }).code === "number" ? (error as { code: number }).code : 1;
           resolve({ code, stdout: String(stdout), stderr: String(stderr) });
@@ -281,7 +339,7 @@ function rowUrl(row: PreviewRow): string | undefined {
  *                                  reporting URLs that do not exist.
  */
 export async function deployPreview(target: PreviewTarget, branch: string, revision?: string): Promise<PreviewOutcome> {
-  const run = target.run ?? hostRunner();
+  const run = target.run ?? previewRunner();
   const bin = target.bin ?? "teploy";
   const timeoutMs = target.timeoutMs ?? 900_000;
   const cwd = target.dir;
@@ -463,7 +521,7 @@ export type RollbackOutcome =
  * Older CLIs that do not support --to fail without a wider fallback.
  */
 export async function rollbackDeploy(target: PreviewTarget, version?: string): Promise<RollbackOutcome> {
-  const run = target.run ?? hostRunner();
+  const run = target.run ?? previewRunner();
   const bin = target.bin ?? "teploy";
   const dest = target.destination !== undefined ? ["-d", target.destination] : [];
   if (!version || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(version)) return { kind: "skipped", reason: "Rollback requires an explicit retained version; previous is not a stable recovery target" };
@@ -478,7 +536,7 @@ export async function rollbackDeploy(target: PreviewTarget, version?: string): P
 
 /** Tear a preview down. Used when a PR closes; the CLI's TTL is the backstop. */
 export async function destroyPreview(target: PreviewTarget, branch: string): Promise<PreviewOutcome> {
-  const run = target.run ?? hostRunner();
+  const run = target.run ?? previewRunner();
   const bin = target.bin ?? "teploy";
   const dest = target.destination !== undefined ? ["-d", target.destination] : [];
   try {
