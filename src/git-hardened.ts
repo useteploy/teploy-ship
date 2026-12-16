@@ -113,6 +113,11 @@ export const HARDENED_GIT_CONFIG: ReadonlyArray<readonly [string, string]> = [
   ["push.recurseSubmodules", "no"],
   ["submodule.recurse", "false"],
   ["push.gpgSign", "false"],
+  // A forge that answers with a redirect is not followed anywhere — not even
+  // on the initial request, git's default (review of the 2026-12 fixes). The
+  // credential header is origin-scoped, but a redirect is still a reply
+  // choosing where the next request goes.
+  ["http.followRedirects", "false"],
   ["protocol.allow", "never"],
 ];
 

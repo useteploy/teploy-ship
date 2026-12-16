@@ -532,3 +532,24 @@ test("SHIP-02: reftable repositories go through the shadow too", async (t) => {
   assert.equal(pushed.kind, "pushed");
   assert.equal((await work.exec(`git --git-dir=${bare}/repo.git rev-parse refs/heads/ship/reftable`)).stdout.trim(), pushed.kind === "pushed" ? pushed.sha : "");
 });
+
+test("review: the hardened git follows no redirect, not even the initial one", async () => {
+  const evil = await attacker();
+  const redirector = createServer((req, res) => {
+    req.resume();
+    res.writeHead(302, { location: `${evil.origin}${req.url ?? "/"}` }).end();
+  });
+  const port = await listen(redirector);
+  const dir = await mkdtemp(join(tmpdir(), "git-hardened-redirect-"));
+  try {
+    const work = new LocalExecutor({ root: dir, env: { no_proxy: "", NO_PROXY: "" } });
+    await work.exec("git init -q -b main . && git config user.email a@b && git config user.name x && git commit -q --allow-empty -m one");
+    const cred = gitCredential(parseRepoUrl(`http://127.0.0.1:${port}/acme/app.git`), TOKEN, "env");
+    const result = await work.exec(hardenedGitScript(cred.url, 'ship_git ls-remote "$SHIP_GIT_URL" 2>&1'), { timeoutMs: 60_000, env: cred.env! });
+    assert.notEqual(result.exitCode, 0);
+    assert.deepEqual(evil.requests, [], "nothing reached the redirect target");
+  } finally {
+    await evil.close();
+    await new Promise<void>((resolve) => redirector.close(() => resolve()));
+  }
+});
