@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { mkdtemp, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,12 +14,15 @@ import {
   GC_INTERVAL_MS,
   bundleMaxBytes,
   gitOutsideSandbox,
+  lockHolderGone,
+  lockHost,
   maintainStaging,
   outsideFetch,
   outsidePush,
   pullBounded,
   stagingRoot,
   sweepGitStaging,
+  takeOverStaleLock,
 } from "./git-outside.js";
 
 /**
@@ -256,12 +259,12 @@ test("tier 2: staging creation and use hold a cross-process lock; concurrent fir
 
   // A lock held by a live process blocks; one whose holder is gone is taken over.
   const dir = stagingFor(bare);
-  writeFileSync(`${dir}.lock`, `${process.ppid} held\n`);
+  writeFileSync(`${dir}.lock`, `${lockHost()} ${process.ppid} held\n`);
   let done = false;
   const blocked = outsideFetch(works[0]!, ref, "", [{ from: "refs/heads/main", to: "refs/remotes/origin/again" }]).then(() => (done = true));
   await new Promise((r) => setTimeout(r, 700));
   assert.equal(done, false, "a live holder's lock is respected");
-  writeFileSync(`${dir}.lock`, "999999999 gone\n");
+  writeFileSync(`${dir}.lock`, `${lockHost()} 999999999 gone\n`);
   await blocked;
   assert.equal(done, true, "a dead holder's lock is taken over");
 });
@@ -296,6 +299,82 @@ test("tier 2: a refused push leaves no cached ref; old cached refs are dropped a
   // And it runs on its own only once per GC_INTERVAL_MS.
   assert.deepEqual(await maintainStaging(dir, stagingRoot(), later + 1000), []);
   assert.ok(GC_INTERVAL_MS <= CACHE_REF_TTL_MS);
+});
+
+test("tier 2: a holder's pid is judged only on its own host; another host's lock waits for the age rule", () => {
+  const here = lockHost();
+  assert.equal(lockHolderGone(`${here} 999999999 x`), true, "a dead pid here is gone");
+  assert.equal(lockHolderGone(`${here} ${process.ppid} x`), false, "a live pid here holds");
+  assert.equal(lockHolderGone(`other-box/boot 999999999 x`), false, "a pid from another host is never checked here");
+  assert.equal(lockHolderGone(`${here.split("/")[0]}/earlier-boot 999999999 x`, `${here.split("/")[0]}/this-boot`), false, "nor one from an earlier boot");
+  assert.equal(lockHolderGone("999999999 old-format"), false, "an unparseable holder is left to the age rule");
+});
+
+test("tier 2: a stale-lock takeover that would move someone else's fresh lock puts it back", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "outside-takeover-"));
+  const path = join(dir, "x.lock");
+  writeFileSync(path, "stale\n");
+  const judged = statSync(path).ino;
+  // Another waiter took the stale one over first and made its own.
+  rmSync(path);
+  writeFileSync(path, "fresh holder\n");
+  assert.notEqual(statSync(path).ino, judged);
+  assert.equal(await takeOverStaleLock(path, judged), false);
+  assert.equal(readFileSync(path, "utf8"), "fresh holder\n", "the live lock is back in place");
+  assert.deepEqual(readdirSync(dir), ["x.lock"], "nothing left aside");
+  // The lock actually judged is taken over.
+  assert.equal(await takeOverStaleLock(path, statSync(path).ino), true);
+  assert.deepEqual(readdirSync(dir), []);
+});
+
+test("tier 2: a push marks the tips it hands the workspace as used, so maintenance mid-push keeps them", async () => {
+  const { ref, bare } = await forge("outside-inflight");
+  const work = new LocalExecutor({ root: await mkdtemp(join(tmpdir(), "outside-inflight-work-")), env: { GIT_CONFIG_GLOBAL: "/dev/null" } });
+  const checkout = await setupRepo(work, { ref, token: "", runId: "run-inflight" });
+  const dir = stagingFor(bare);
+  const timesFile = join(dir, ".git", "ship-cache-times.json");
+  // Every cached ref looks old: written long ago.
+  const old = Date.now() - CACHE_REF_TTL_MS + 60_000;
+  const aged = Object.fromEntries(Object.keys(JSON.parse(readFileSync(timesFile, "utf8")) as Record<string, number>).map((k) => [k, old]));
+  writeFileSync(timesFile, JSON.stringify(aged));
+  await work.exec("echo n > n.txt && git add -A && git commit -qm n");
+  const sha = (await work.exec("git rev-parse HEAD")).stdout.trim();
+  // Maintenance runs (as another process would) while the workspace bundles.
+  let maintained: string[] | undefined;
+  const racing: AgentExecutor = {
+    exec: async (command, options) => {
+      if (maintained === undefined && command.includes("git bundle create")) {
+        maintained = await other.maintainStaging(dir, stagingRoot(), Date.now() + 120_000, true);
+      }
+      return work.exec(command, options);
+    },
+    putFile: work.putFile.bind(work),
+    getFile: work.getFile.bind(work),
+    destroy: work.destroy.bind(work),
+  };
+  const other = (await import(`./git-outside.js?inflight=${Date.now()}`)) as typeof import("./git-outside.js");
+  // No bases: a base refresh would re-fetch (and so re-time) main by itself.
+  await outsidePush(racing, ref, "", { sha, branch: checkout.branch, bases: [] });
+  assert.deepEqual(maintained, [], "nothing the push handed out had expired");
+  for (const tip of Object.keys(aged)) {
+    assert.ok((JSON.parse(readFileSync(timesFile, "utf8")) as Record<string, number>)[tip]! > old, `tip ${tip} was refreshed`);
+  }
+});
+
+test("tier 2: a cache ref that cannot be written fails the push instead of leaving the commit unpinned", async () => {
+  const { ref, bare } = await forge("outside-pin");
+  const work = new LocalExecutor({ root: await mkdtemp(join(tmpdir(), "outside-pin-work-")), env: { GIT_CONFIG_GLOBAL: "/dev/null" } });
+  const checkout = await setupRepo(work, { ref, token: "", runId: "run-pin" });
+  await work.exec("echo p > p.txt && git add -A && git commit -qm p");
+  const sha = (await work.exec("git rev-parse HEAD")).stdout.trim();
+  await outsidePush(work, ref, "", { sha, branch: checkout.branch, bases: [] });
+  const dir = stagingFor(bare);
+  // Staging still has the objects but no ref, and the ref cannot be written (a held ref lock).
+  execSync(`git update-ref -d refs/ship-cache/${sha}`, { cwd: dir });
+  mkdirSync(join(dir, ".git", "refs", "ship-cache"), { recursive: true });
+  writeFileSync(join(dir, ".git", "refs", "ship-cache", `${sha}.lock`), "");
+  await assert.rejects(outsidePush(work, ref, "", { sha, branch: `${checkout.branch}-again`, bases: [] }), /pin /);
+  rmSync(join(dir, ".git", "refs", "ship-cache", `${sha}.lock`));
 });
 
 test("tier 2: the sweep removes staging repositories unused for a week and keeps the rest", async () => {

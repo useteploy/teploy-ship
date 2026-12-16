@@ -51,12 +51,14 @@
  */
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { mkdir, open, readFile, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
+import { link, lstat, mkdir, open, readFile, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 
 import type { AgentExecutor } from "@neutron-build/agents";
 
+import { BoundedReadError, pullWorkspaceFile } from "./bounded-read.js";
 import { gitCredential, type RepoRef } from "./git.js";
 import { hardenedGitScript, shellQuote } from "./git-hardened.js";
 import { stateDir } from "./run-store.js";
@@ -178,13 +180,65 @@ function alive(pid: number): boolean {
 }
 
 /**
+ * This machine, as a lock holder names it: hostname plus, where Linux has
+ * one, the boot id — a pid is only meaningful on the host (and boot) that
+ * issued it, so liveness is judged only for a holder from here.
+ */
+export function lockHost(): string {
+  let boot = "";
+  try {
+    boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+  } catch {
+    // not Linux: the hostname alone
+  }
+  return `${hostname()}/${boot}`.replace(/\s+/g, "_");
+}
+
+/**
+ * Whether the lock content `held` (written `<host> <pid> <uuid>`) belongs to
+ * a holder that is gone. A holder from another host (or an earlier boot) is
+ * never judged by pid: only the age rule applies to it.
+ */
+export function lockHolderGone(held: string, here = lockHost()): boolean {
+  const [host, pidText] = held.trim().split(" ");
+  if (host === undefined || pidText === undefined || host !== here) return false;
+  const pid = Number(pidText);
+  return pid !== process.pid && !alive(pid);
+}
+
+/**
+ * Take over the stale lock at `path` that was judged stale while it had
+ * inode `judgedIno`. The rename aside is atomic, but between judging and
+ * renaming another waiter may already have taken the stale lock over and
+ * made a fresh one: if what was moved is not the inode judged, it is put
+ * back (a hard link restores the same file) and the caller retries.
+ * Returns whether the stale lock was removed.
+ */
+export async function takeOverStaleLock(path: string, judgedIno: number): Promise<boolean> {
+  const aside = `${path}.stale-${randomUUID()}`;
+  if (!(await rename(path, aside).then(() => true, () => false))) return false;
+  const moved = await lstat(aside).catch(() => undefined);
+  if (moved !== undefined && moved.ino !== judgedIno) {
+    // Someone's live lock: put it back. If yet another lock appeared in the
+    // meantime (EEXIST), that one holds; this one's holder will find its
+    // token gone at unlock and remove nothing.
+    await link(aside, path).catch(() => undefined);
+    await rm(aside, { force: true });
+    return false;
+  }
+  await rm(aside, { force: true });
+  return true;
+}
+
+/**
  * The cross-process half of withLock: `<dir>.lock`, created O_EXCL, holding
- * the holder's pid. A lock whose holder is gone, or that is older than
- * LOCK_STALE_MS, is taken over.
+ * `<host> <pid> <uuid>`. A lock whose holder (on this host) is gone, or that
+ * is older than LOCK_STALE_MS, is taken over — checking that the file moved
+ * aside is the very one judged stale.
  */
 async function fileLock(dir: string): Promise<() => Promise<void>> {
   const path = `${dir}.lock`;
-  const token = `${process.pid} ${randomUUID()}\n`;
+  const token = `${lockHost()} ${process.pid} ${randomUUID()}\n`;
   for (let attempt = 0; ; attempt++) {
     try {
       const handle = await open(path, "wx", 0o600);
@@ -197,14 +251,13 @@ async function fileLock(dir: string): Promise<() => Promise<void>> {
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
     }
-    const [held, info] = await Promise.all([readFile(path, "utf8").catch(() => ""), stat(path).catch(() => undefined)]);
+    const info = await lstat(path).catch(() => undefined);
     if (info === undefined) continue;
-    const pid = Number(held.split(" ")[0]);
-    const stale = Date.now() - info.mtimeMs > LOCK_STALE_MS || (held !== "" && pid !== process.pid && !alive(pid));
+    const held = await readFile(path, "utf8").catch(() => "");
+    // Read after the lstat: if the file was replaced in between, the inode check below catches it.
+    const stale = Date.now() - info.mtimeMs > LOCK_STALE_MS || (held !== "" && lockHolderGone(held));
     if (stale) {
-      // Take over by renaming the stale file aside first: of two waiters, only one rename succeeds.
-      const aside = `${path}.stale-${randomUUID()}`;
-      if (await rename(path, aside).then(() => true, () => false)) await rm(aside, { force: true });
+      await takeOverStaleLock(path, info.ino);
       continue;
     }
     await new Promise((r) => setTimeout(r, Math.min(50 * 2 ** Math.min(attempt, 5), 1000)));
@@ -251,9 +304,17 @@ async function cacheTimes(dir: string): Promise<Record<string, number>> {
 
 /** Point refs/ship-cache/<sha> at sha and note when (the worker's clock, not a commit date the agent wrote). Call under the lock. */
 async function cacheRef(dir: string, root: string, sha: string, now = Date.now()): Promise<void> {
-  await stagingGit(dir, root, ["update-ref", `refs/ship-cache/${sha}`, sha]);
+  const updated = await stagingGit(dir, root, ["update-ref", `refs/ship-cache/${sha}`, sha]);
+  // An unrecorded ref is an unpinned object: the next gc could take it mid-push.
+  if (updated.code !== 0) throw failed(`pin ${sha.slice(0, 12)} in the staging repository`, updated);
+  await touchCacheTimes(dir, [sha], now);
+}
+
+/** Note `shas` as used now, so maintenance keeps their cached refs (and objects) for another CACHE_REF_TTL_MS. Call under the lock. */
+async function touchCacheTimes(dir: string, shas: string[], now = Date.now()): Promise<void> {
+  if (shas.length === 0) return;
   const times = await cacheTimes(dir);
-  times[sha] = now;
+  for (const sha of shas) times[sha] = now;
   await writeFile(join(dir, ".git", CACHE_TIMES), JSON.stringify(times), { mode: 0o600 });
 }
 
@@ -417,45 +478,22 @@ async function stagingHas(dir: string, root: string, shas: string[]): Promise<Se
 
 const TRANSFER_DIR = ".git/ship-transfer";
 
-/** Bounded read-back: 64 KiB blocks, 128 of them (8 MiB) per exec. */
-const PULL_BLOCK = 64 * 1024;
-const PULL_BLOCKS = 128;
-
 /**
  * Copy `path` from the workspace to the worker file `dest`, refusing past
- * `max` bytes. Each exec reads at most PULL_BLOCKS blocks with dd and
- * base64s them, its output capped, so the worker never holds more than one
- * chunk however the agent swaps the file (/dev/zero, a sparse file, a FIFO);
- * a symlink or anything not a regular file is refused outright.
+ * `max` bytes: the bounded read of bounded-read.ts (dd + base64 through
+ * exec, one capped chunk at a time, straight to disk), so the worker never
+ * holds more than one chunk however the agent swaps the file (/dev/zero, a
+ * sparse file, a FIFO); a symlink or anything not a regular file is refused.
  */
 export async function pullBounded(executor: AgentExecutor, path: string, max: number, dest: string): Promise<number> {
-  const chunkBytes = PULL_BLOCK * PULL_BLOCKS;
-  // base64 of one chunk, with its line breaks, and slack.
-  const outputCap = Math.ceil(chunkBytes / 3) * 4 + Math.ceil(chunkBytes / 57) + 4096;
-  const quoted = shellQuote(path);
-  const handle = await open(dest, "wx", 0o600);
-  let total = 0;
   try {
-    for (let skip = 0; ; skip += PULL_BLOCKS) {
-      const result = await executor.exec(
-        [
-          `[ -f ${quoted} ] && [ ! -L ${quoted} ] || { echo "ship: ${path.replace(/[^\w./-]/g, "?")} is not a regular file" >&2; exit 3; }`,
-          `dd if=${quoted} bs=${PULL_BLOCK} skip=${skip} count=${PULL_BLOCKS} 2>/dev/null | base64`,
-        ].join("\n"),
-        { timeoutMs: 300_000, maxOutputBytes: outputCap },
-      );
-      if (result.timedOut === true || result.exitCode !== 0) {
-        throw failed("read the work branch bundle back from the workspace", { code: result.timedOut === true ? 124 : result.exitCode, stdout: result.stdout ?? "", stderr: result.stderr ?? "" });
-      }
-      if (result.truncated === true) throw new Error("git step failed: the work branch bundle changed while it was read (a chunk overran its cap)");
-      const chunk = Buffer.from(result.stdout, "base64");
-      total += chunk.byteLength;
-      if (total > max) throw new Error(`repository too large to publish from outside the sandbox (over ${max} bytes read; SHIP_GIT_BUNDLE_MAX_BYTES)`);
-      await handle.write(chunk);
-      if (chunk.byteLength < chunkBytes) return total;
+    return await pullWorkspaceFile(executor, path, max, dest);
+  } catch (e) {
+    if (e instanceof BoundedReadError && e.reason === "too-large") {
+      throw new Error(`repository too large to publish from outside the sandbox (over ${max} bytes; SHIP_GIT_BUNDLE_MAX_BYTES)`);
     }
-  } finally {
-    await handle.close();
+    if (e instanceof BoundedReadError) throw new Error(`git step failed: the work branch bundle: ${e.message}`);
+    throw e;
   }
 }
 
@@ -640,7 +678,16 @@ export async function outsidePush(
     if (bases.length > 0) {
       await fetchIntoStaging(dir, root, remote, token, bases.map((from) => ({ from, to: "refs/ship-unused" })), 50, true).catch(() => undefined);
     }
-    return { present: (await stagingHas(dir, root, [options.sha])).has(options.sha), tips: await stagingTips(dir, root) };
+    const present = (await stagingHas(dir, root, [options.sha])).has(options.sha);
+    const tips = await stagingTips(dir, root);
+    // Everything this push relies on between here and step 3 — the tips the
+    // workspace bundle will exclude, and the sha itself if staging has it —
+    // is marked used now, and the sha pinned by a ref: maintenance in another
+    // process (or a later staging() call) must not expire or gc them while
+    // the workspace is still bundling.
+    await touchCacheTimes(dir, tips);
+    if (present && !tips.includes(options.sha)) await cacheRef(dir, root, options.sha);
+    return { present, tips };
   });
 
   // 2. Unless staging already has the commit, the workspace bundles it —
