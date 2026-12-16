@@ -89,7 +89,7 @@ import type { BudgetGate } from "./budget-gate.js";
 import { NucleusAdmission } from "./admission.js";
 import type { AdmissionControl } from "./admission.js";
 import type { RepoPolicyConfig } from "./repo-policy.js";
-import { effectiveAllowlist, parseOriginTokens, policyFromEnv } from "./repo-policy.js";
+import { credentialWarnings, effectiveAllowlist, parseCredentialOrigin, parseOriginTokens, policyFromEnv } from "./repo-policy.js";
 import {
   colocationOverrideNotice,
   colocationOverridden,
@@ -2208,6 +2208,7 @@ export function startWorker(options: WorkerOptions): {
   // Deliberately fire-and-forget with its own error handling: a probe that
   // cannot run must not stop a worker from starting, but it also must not be
   // silently read as "safe" (detectForgeColocation reports it as unknown).
+  for (const warning of credentialWarnings(options.repoPolicy ?? policyFromEnv())) log(`[worker] WARNING: ${warning}`);
   void checkForgeColocation({ executor: options.executor, repoPolicy: options.repoPolicy, log }).catch((error) => {
     log(`[worker] forge co-location check: ${error instanceof Error ? error.message : String(error)}`);
   });
@@ -2593,5 +2594,9 @@ export function forgeOrigins(policy?: RepoPolicyConfig): string[] {
   // record's clone URL, which is exactly the set a run can be pointed at.
   for (const entry of effectiveAllowlist(policy ?? {})) add(entry.origin);
   for (const origin of Object.keys(parseOriginTokens(policy?.originTokens))) add(origin);
+  // The bound origin of SHIP_GIT_TOKEN is not an allowlist entry (it only says
+  // where that token may go), but a credential does go there.
+  const bound = parseCredentialOrigin(policy?.gitTokenOrigin);
+  if (bound !== undefined && bound !== null) add(bound);
   return [...out];
 }

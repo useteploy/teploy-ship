@@ -177,22 +177,34 @@ export function parseOriginTokens(raw: string | undefined): Record<string, strin
  * The ONE case that still needs an explicit answer is the origin-less
  * SHIP_GIT_TOKEN, because that credential has no host attached — it goes
  * wherever the URL says, which is precisely the token-exfiltration path. A
- * deployment using only that token must say where it may be sent:
- * SHIP_REPO_ALLOWLIST for each origin it may reach, or SHIP_GIT_TOKEN_ORIGIN
- * to bind it to one — which, being a statement about one origin, seeds the
- * allowlist exactly like a per-origin credential does.
+ * deployment using only that token must say where it may be sent through
+ * SHIP_REPO_ALLOWLIST.
+ *
+ * Two rules keep an implied entry from WIDENING what the operator declared
+ * (review of the 2026-12 audit fixes):
+ *
+ * - SHIP_GIT_TOKEN_ORIGIN never seeds the allowlist. It binds where the token
+ *   may be sent, nothing more: `SHIP_REPO_ALLOWLIST=https://github.com/myorg`
+ *   plus `SHIP_GIT_TOKEN_ORIGIN=https://github.com` used to allow — and hand
+ *   the token to — `github.com/attacker/evil`.
+ * - A SHIP_GIT_TOKENS origin seeds the allowlist only when SHIP_REPO_ALLOWLIST
+ *   does not already mention that origin. Naming `https://github.com/myorg`
+ *   is a narrower answer about github.com; a token for github.com does not
+ *   turn it back into "all of github.com". An origin the declared list does
+ *   not mention at all is still implied, as before.
  */
 export function effectiveAllowlist(config: RepoPolicyConfig): RepoAllowEntry[] {
   const declared = parseAllowlist(config.allowlist);
+  const declaredOrigins = new Set(declared.map((e) => e.origin));
   // Project records widen the list by exact repo (never by origin or owner):
   // the env stays as the floor a stranger install sets once, and each project
   // added through the page or CLI is one more repo the token may reach.
   for (const entry of parseAllowlist((config.projects ?? []).join(","))) {
     if (entry.repo !== undefined) declared.push(entry);
   }
-  const implied: RepoAllowEntry[] = Object.keys(parseOriginTokens(config.originTokens)).map((origin) => ({ origin }));
-  const bound = parseCredentialOrigin(config.gitTokenOrigin);
-  if (bound !== undefined && bound !== null) implied.push({ origin: bound });
+  const implied: RepoAllowEntry[] = Object.keys(parseOriginTokens(config.originTokens))
+    .filter((origin) => !declaredOrigins.has(origin))
+    .map((origin) => ({ origin }));
   const seen = new Set(declared.map((e) => `${e.origin}|${e.owner ?? ""}|${e.repo ?? ""}`));
   for (const entry of implied) {
     const key = `${entry.origin}||`;
@@ -202,6 +214,32 @@ export function effectiveAllowlist(config: RepoPolicyConfig): RepoAllowEntry[] {
     }
   }
   return declared;
+}
+
+/**
+ * Configuration that sends one credential further than it should, as lines
+ * for the worker's startup log. Today: an unbound SHIP_GIT_TOKEN that would be
+ * sent to more than one allowed origin (audit 2026-12, S-5) — each forge is
+ * handed every other forge's token.
+ */
+export function credentialWarnings(config: RepoPolicyConfig): string[] {
+  const warnings: string[] = [];
+  if (config.gitToken === undefined || config.gitToken === "") return warnings;
+  if (parseCredentialOrigin(config.gitTokenOrigin) !== undefined) return warnings;
+  const byOrigin = parseOriginTokens(config.originTokens);
+  const origins = new Set<string>();
+  for (const entry of effectiveAllowlist(config)) {
+    if (byOrigin[entry.origin] !== undefined) continue;
+    if (entry.origin === "https://github.com" && config.githubToken !== undefined && config.githubToken !== "") continue;
+    origins.add(entry.origin);
+  }
+  if (origins.size > 1) {
+    warnings.push(
+      `SHIP_GIT_TOKEN is sent to ${origins.size} allowed origins (${[...origins].sort().join(", ")}): each is handed a token meant for another. ` +
+        "Bind it to one with SHIP_GIT_TOKEN_ORIGIN and give the others their own credential in SHIP_GIT_TOKENS.",
+    );
+  }
+  return warnings;
 }
 
 /**
@@ -280,9 +318,13 @@ function assertRepoAllowedDecision(
  *
  * The generic token went to EVERY allowlisted origin (audit 2026-12, S-5): a
  * run on an allowed second forge was handed the first forge's token.
- * SHIP_GIT_TOKEN_ORIGIN binds it to one origin; bound, it is refused everywhere
- * else. Unbound, behaviour is unchanged — an existing deployment keeps working,
- * and the error below names the two ways to fix it.
+ * SHIP_GIT_TOKEN_ORIGIN binds it to one origin; bound, an allowlisted repo on
+ * any other origin gets NO credential (an empty string — a public repository
+ * still clones, a private one fails at the forge), never the token and never
+ * an exception that would stop a credential-free run. Unbound, behaviour is
+ * unchanged — an existing deployment keeps working, and the worker logs a
+ * warning at startup (credentialWarnings) when that sends one token to more
+ * than one origin.
  */
 export function credentialFor(ref: RepoRef, config: RepoPolicyConfig): string {
   if (ref.base === "file://") return "";
@@ -311,9 +353,5 @@ export function credentialFor(ref: RepoRef, config: RepoPolicyConfig): string {
     );
   }
   if (bound === ref.base.toLowerCase()) return config.gitToken;
-  throw new RepoNotAllowedError(
-    repo,
-    `SHIP_GIT_TOKEN is bound to ${bound} (SHIP_GIT_TOKEN_ORIGIN) — refusing to send it to another origin. ` +
-      `Give ${ref.base} its own credential in SHIP_GIT_TOKENS, or unset SHIP_GIT_TOKEN_ORIGIN to send the token to every allowlisted origin.`,
-  );
+  return "";
 }
