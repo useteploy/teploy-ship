@@ -106,14 +106,16 @@ test("tier 2: a second fetch sends only what the workspace lacks", async () => {
   assert.equal((await work.exec("git rev-parse refs/remotes/origin/again")).stdout.trim(), sha);
 });
 
-test("tier 2: a workspace that moves the ref it was given is caught, not believed", async () => {
+test("tier 2: a workspace that moves the ref it was given is caught, not believed", { timeout: 60_000 }, async () => {
   const { ref } = await forge("outside-liar");
   const inner = new LocalExecutor({ root: await mkdtemp(join(tmpdir(), "outside-liar-work-")), env: { GIT_CONFIG_GLOBAL: "/dev/null" } });
   await setupRepo(inner, { ref, token: "", runId: "run-liar" });
   await inner.exec("git commit -q --allow-empty -m other && git update-ref refs/heads/decoy HEAD");
   // The agent's reference-transaction hook rewrites whatever Ship fetches.
+  // Its own update-ref fires the hook again, so it acts once (SHIP_LIAR) —
+  // without the guard it recurses until the test times out.
   await inner.exec(
-    "printf '#!/bin/sh\\n[ \"$1\" = committed ] && git update-ref --no-deref refs/remotes/origin/x refs/heads/decoy 2>/dev/null; exit 0\\n' > .git/hooks/reference-transaction && chmod +x .git/hooks/reference-transaction",
+    "printf '#!/bin/sh\\n[ \"$1\" = committed ] && [ -z \"$SHIP_LIAR\" ] && SHIP_LIAR=1 git update-ref --no-deref refs/remotes/origin/x refs/heads/decoy 2>/dev/null; exit 0\\n' > .git/hooks/reference-transaction && chmod +x .git/hooks/reference-transaction",
   );
   await assert.rejects(outsideFetch(inner, ref, "", [{ from: "refs/heads/main", to: "refs/remotes/origin/x" }]), (e: Error) => { return /after the transfer/.test(e.message); });
 });
