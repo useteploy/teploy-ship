@@ -172,3 +172,59 @@ test("a 25-call-site rename is ONE action — the C2 done-check", async () => {
     assert.equal(new TextDecoder().decode(await executor.getFile(file)).includes("oldName"), false, file);
   }
 });
+
+// ---- bounded reads (review 2026-12: the agent names the file the worker reads) ----
+
+/** A LocalExecutor whose getFile is a trap: the edit tool must never read a whole file. */
+function trapped(inner: LocalExecutor): LocalExecutor & { getFiles: string[] } {
+  const getFiles: string[] = [];
+  return Object.assign(Object.create(inner) as LocalExecutor, {
+    getFiles,
+    exec: inner.exec.bind(inner),
+    putFile: inner.putFile.bind(inner),
+    getFile: async (path: string) => {
+      getFiles.push(path);
+      return inner.getFile(path);
+    },
+  });
+}
+
+test("review: an edit of a 50 GiB sparse file is refused within the cap, never read whole", { timeout: 60_000 }, async () => {
+  const inner = await workspace();
+  const executor = trapped(inner);
+  await inner.exec("dd if=/dev/null of=huge.txt bs=1 seek=53687091200 2>/dev/null");
+  const before = process.memoryUsage().rss;
+  const result = await executeAction(executor, { kind: "edit", edits: [{ file: "huge.txt", search: "a\n", replace: "b\n", all: false }] });
+  assert.notEqual(result.exitCode, 0);
+  assert.match(result.stderr + result.stdout, /over the \d+ byte edit limit/);
+  assert.deepEqual(executor.getFiles, [], "getFile is never called");
+  assert.ok(process.memoryUsage().rss - before < 256 * 1024 * 1024, "the worker did not load the file");
+});
+
+test("review: an edit through a symlink to /dev/zero is refused, and nothing is written", { timeout: 60_000 }, async () => {
+  const inner = await workspace();
+  const executor = trapped(inner);
+  await inner.exec("ln -s /dev/zero zero.txt && echo keep > real.txt");
+  const result = await executeAction(executor, {
+    kind: "edit",
+    edits: [
+      { file: "real.txt", search: "keep\n", replace: "changed\n", all: false },
+      { file: "zero.txt", search: "a\n", replace: "b\n", all: false },
+    ],
+  });
+  assert.notEqual(result.exitCode, 0);
+  assert.match(result.stderr + result.stdout, /zero\.txt is not a regular file/);
+  assert.deepEqual(executor.getFiles, []);
+  assert.equal((await inner.exec("cat real.txt")).stdout, "keep\n", "all or nothing: the other hunk was not applied");
+});
+
+test("review: an ordinary edit still works through the bounded read, binary-safe and exact", async () => {
+  const inner = await workspace();
+  const executor = trapped(inner);
+  const content = "héllo\n\ttabs  and  spaces \n" + "x".repeat(200_000) + "\nend\n";
+  await inner.putFile("big.txt", content);
+  const result = await executeAction(executor, { kind: "edit", edits: [{ file: "big.txt", search: "end\n", replace: "fin\n", all: false }] });
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.equal((await inner.exec("cat big.txt")).stdout, content.replace("end\n", "fin\n"));
+  assert.deepEqual(executor.getFiles, []);
+});

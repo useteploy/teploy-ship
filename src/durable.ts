@@ -1,6 +1,7 @@
 import { repoKeyOf } from "./repository-scope.js";
 export { repoKeyOf } from "./repository-scope.js";
 import { assertRestoredRepository } from "./workspace-integrity.js";
+import { readWorkspaceText } from "./bounded-read.js";
 import { isWebm, RECORDING_DATA_CLASS, SCREENSHOT_RETENTION_MS, type ArtifactStore } from "./artifacts.js";
 import { prepareEnvironment, type EnvironmentPreparation } from "./environment.js";
 import type { RunOrigin } from "./notify.js";
@@ -5369,13 +5370,18 @@ async function changedFiles(executor: AgentExecutor): Promise<ChangedFile[]> {
   return parseNumstat(numstat.stdout).map((file) => ({ ...file, isDelete: deletedSet.has(file.path) }));
 }
 
+/** The largest file the critic's read_file reads; it shows the reviewer 20 000 chars anyway. */
+const CRITIC_READ_MAX_BYTES = 1024 * 1024;
+
 async function readWorkspaceFile(executor: AgentExecutor, workdir: string, path: string): Promise<string> {
   const relative = path.replace(/^\.\//, "");
   if (relative.startsWith("/") || relative.split("/").includes("..")) {
     throw new Error("path must be relative to the repository root");
   }
   const full = `${workdir.replace(/\/$/, "")}/${relative}`;
-  return new TextDecoder().decode(await executor.getFile(full));
+  // Bounded: the reviewer names the path; a whole-file read of a huge or
+  // /dev/zero file would exhaust the worker (review 2026-12).
+  return readWorkspaceText(executor, full, CRITIC_READ_MAX_BYTES, { absolute: true });
 }
 
 /**

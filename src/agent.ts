@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { generateText } from "@neutron-build/ai";
 
 import { ASK_UNAVAILABLE } from "./ask.js";
+import { BoundedReadError, readWorkspaceText } from "./bounded-read.js";
 import type { Message, ModelAdapter, Usage } from "@neutron-build/ai";
 import type { AgentExecutor, ExecResult } from "@neutron-build/agents";
 
@@ -693,6 +694,15 @@ async function runAction(
  * exactly which hunk failed and why, which is the observation the agent needs
  * to fix it in one more turn rather than bisecting by hand.
  */
+/**
+ * The largest file the edit tool reads (review, 2026-12): the agent names the
+ * file, so a whole-file read let `truncate -s 50G f` and an edit of `f`
+ * exhaust the worker's memory. Past this the edit refuses and the agent
+ * edits with a command instead; a symlink is refused too (it could point at
+ * /dev/zero).
+ */
+export const EDIT_MAX_BYTES = 8 * 1024 * 1024;
+
 async function applyEdits(executor: AgentExecutor, edits: EditHunk[]): Promise<ExecResult> {
   const files = new Map<string, string>();
   const counts: Array<{ file: string; replacements: number }> = [];
@@ -703,8 +713,15 @@ async function applyEdits(executor: AgentExecutor, edits: EditHunk[]): Promise<E
     let current = files.get(hunk.file);
     if (current === undefined) {
       try {
-        current = new TextDecoder().decode(await executor.getFile(hunk.file));
-      } catch {
+        current = await readWorkspaceText(executor, hunk.file, EDIT_MAX_BYTES);
+      } catch (e) {
+        const noneApplied = i > 0 ? " No hunk in this block was applied." : "";
+        if (e instanceof BoundedReadError && e.reason === "too-large") {
+          return fail(`edit failed${label}: ${hunk.file} is over the ${EDIT_MAX_BYTES} byte edit limit; change it with a command (sed, a script) instead.${noneApplied}`);
+        }
+        if (e instanceof BoundedReadError && e.reason === "not-regular") {
+          return fail(`edit failed${label}: ${hunk.file} is not a regular file (a symlink, FIFO or device); edit the file it stands for by its own path.${noneApplied}`);
+        }
         return fail(`edit failed${label}: no such file: ${hunk.file} (use \`\`\`create for new files)`);
       }
     }

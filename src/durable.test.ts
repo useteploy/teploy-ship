@@ -25,6 +25,7 @@ import { defaultApprovalPolicy } from "./approval.js";
 import { SETTLE_NUDGE, SETTLE_STOP } from "./recovery.js";
 import { runVerificationSummary } from "./verification-summary.js";
 import type { WarmState } from "./warm.js";
+import { withBoundedReads } from "./testing/bounded-read-fake.js";
 
 /**
  * The paragraph a workspace run with no suite renders as its `summary`
@@ -4953,7 +4954,7 @@ function imageLookProvider(snapshot: string): { provider: ExecutorProvider; look
         return { handle: "look-image-fake" };
       },
       attach() {
-        return executor;
+        return withBoundedReads(executor);
       },
     },
   };
@@ -5301,7 +5302,7 @@ function lookRecordProvider(snapshot: string, report: string, options: { text?: 
         return { handle: "look-record-fake" };
       },
       attach() {
-        return executor;
+        return withBoundedReads(executor);
       },
     },
   };

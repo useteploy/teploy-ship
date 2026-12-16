@@ -5,6 +5,7 @@ import type { AgentExecutor } from "@neutron-build/agents";
 import type { EmbeddingAdapter } from "@neutron-build/ai";
 import { NucleusCodeIndex, chunkText, coverageLine, formatSearchHits, indexablePath, orderPaths, symbolsIn, withDeadline } from "./code-index.js";
 import type { NucleusPgwire } from "./nucleus-pgwire.js";
+import { withBoundedReads } from "./testing/bounded-read-fake.js";
 
 test("chunkText: windows with overlap, 1-indexed inclusive ranges, blank-only chunks dropped", () => {
   const lines = Array.from({ length: 130 }, (_, i) => `line ${i + 1}`);
@@ -223,14 +224,14 @@ function fakeDb(): { db: NucleusPgwire; sql: string[] } {
 }
 
 function fakeExecutor(files: Record<string, string>): AgentExecutor {
-  return {
+  return withBoundedReads({
     exec: async (cmd: string) => ({
       exitCode: 0,
       stdout: cmd === "git ls-files" ? Object.keys(files).join("\n") : "",
       stderr: "",
     }),
     getFile: async (path: string) => new TextEncoder().encode(files[path] ?? ""),
-  } as unknown as AgentExecutor;
+  } as unknown as AgentExecutor);
 }
 
 test("a refresh whose deadline has passed stops before embedding anything and says so", async () => {

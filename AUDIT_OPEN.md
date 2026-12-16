@@ -123,11 +123,21 @@ same change. Identifiers (S-1 … S-12) are the audit's.
 - *Tests and the real state dir (Info):* root and web `pnpm test` preload a
   throwaway `TEPLOY_SHIP_STATE` (and git staging dir); both suites run clean
   with `HOME` pointed at an empty directory.
-- *Still open, same class as the push read-back:* other `getFile` callers
-  (`agent.ts` edits, `code-index.ts`, `ladder-steps.ts` screenshots,
-  `durable.ts` artifact reads) still read a whole workspace file into worker
-  memory. Bounding them needs a max-bytes `getFile` in the executor client
-  and the sandbox daemon (Neutron/teploy), or the same exec read-back.
+- *Whole-file `getFile` reads elsewhere (closed 2026-12-16, same branch):*
+  every worker read of a workspace file now goes through
+  `src/bounded-read.ts` (the push read-back's mechanism, generalised: `dd` +
+  `base64` through exec, a per-caller byte cap, symlinks and non-regular
+  files refused) — no executor or daemon change, so no Neutron release. The
+  edit tool (8 MiB; the agent names the file: `truncate -s 50G f` then an
+  edit of `f` used to exhaust the worker), the code index (its 100 KB
+  per-file cap), stack detection (the manifest/lockfile caps), look
+  screenshots/page text/recordings, the ladder's screenshots, flow text and
+  recordings, and the critic's `read_file` (1 MiB). Pinned by
+  `src/editor.test.ts` (a 50 GiB sparse file and a symlink to /dev/zero) and
+  `src/bounded-read.test.ts`. The tier-2 lock takeover now checks the inode
+  it judged stale and judges pids only from the same host and boot; a push
+  re-times the cached refs it hands out and pins its sha before the
+  workspace bundles.
 
 **SHIP-02 tier 2 — credentialed git moved out of the agent's container (fixed in code 2026-12-15, live proof owed).**
 `src/git-outside.ts`, default on (`SHIP_GIT_OUTSIDE_SANDBOX`). Every clone,

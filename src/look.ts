@@ -30,6 +30,7 @@ import { createHash } from "node:crypto";
 
 import type { AgentExecutor, ExecResult } from "@neutron-build/agents";
 
+import { BoundedReadError, readWorkspaceBytes } from "./bounded-read.js";
 import { LOOK_IMAGE_DATA_CLASS, RECORDING_DATA_CLASS, type ArtifactBinding, type ArtifactStore } from "./artifacts.js";
 import type { Action } from "./actions.js";
 import { firstSecretIn, withheldRecordingReason, type KnownSecret } from "./redact.js";
@@ -471,7 +472,7 @@ export async function runLookImage(executor: AgentExecutor, scriptSuffix: string
   if (result.exitCode !== 0 || result.truncated) return result;
   let bytes: Uint8Array;
   try {
-    bytes = await executor.getFile(lookShotPath(scriptSuffix));
+    bytes = await readWorkspaceBytes(executor, lookShotPath(scriptSuffix), LOOK_SHOT_MAX_BYTES);
   } catch {
     // The text observation succeeded but the screenshot never came back —
     // report that as part of the observation rather than failing the turn.
@@ -491,6 +492,10 @@ export async function runLookImage(executor: AgentExecutor, scriptSuffix: string
 export const LOOK_REC_DIR = `${LOOK_DIR}/rec`;
 /** The artifact store's hard ceiling (artifacts.ts), stated here so the drop reason can name it. */
 export const LOOK_RECORD_MAX_BYTES = 4 * 1024 * 1024;
+/** A look screenshot's ceiling (a 1280x800 PNG is well under 4 MiB). */
+export const LOOK_SHOT_MAX_BYTES = 16 * 1024 * 1024;
+/** The session's page text: the recorder writes at most 512 KiB; anything past this is not the recorder's file. */
+export const LOOK_TEXT_MAX_BYTES = 4 * 1024 * 1024;
 
 /**
  * What the `look-record` step recorded. Every branch is run-page context:
@@ -685,7 +690,7 @@ export async function runLookRecordFinalise(
   // verdict rides the step result.
   let text = "";
   try {
-    text = new TextDecoder().decode(await executor.getFile(`${LOOK_REC_DIR}/text.txt`));
+    text = new TextDecoder().decode(await readWorkspaceBytes(executor, `${LOOK_REC_DIR}/text.txt`, LOOK_TEXT_MAX_BYTES));
   } catch {
     // No text file (a session whose pages never yielded text) is not a
     // failure; there is simply nothing to match beyond what exists.
@@ -697,9 +702,12 @@ export async function runLookRecordFinalise(
   }
   let bytes: Uint8Array;
   try {
-    bytes = await executor.getFile(report.file);
+    bytes = await readWorkspaceBytes(executor, report.file, LOOK_RECORD_MAX_BYTES);
   } catch (error) {
     await cleanup();
+    if (error instanceof BoundedReadError && error.reason === "too-large") {
+      return { kind: "dropped", reason: `the assembled recording is over the ${LOOK_RECORD_MAX_BYTES} byte cap: dropped rather than truncated` };
+    }
     return { kind: "failed", reason: `the assembled recording never came back from the sandbox: ${error instanceof Error ? error.message : String(error)}` };
   }
   if (artifacts?.putTemporary === undefined) {

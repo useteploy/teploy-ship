@@ -33,6 +33,7 @@ import {
 } from "./look.js";
 import type { LookAction } from "./look.js";
 import { RECORDING_DATA_CLASS } from "./artifacts.js";
+import { withBoundedReads } from "./testing/bounded-read-fake.js";
 
 /**
  * The fake driver (deterministic, no network): an executor that answers the
@@ -154,7 +155,7 @@ function fakeLookDriver(): FakeLookRun {
     commands,
     files,
     actions,
-    executor: {
+    executor: withBoundedReads({
       exec,
       putFile: async (path, data) => {
         files.set(path, typeof data === "string" ? data : new TextDecoder().decode(data));
@@ -164,7 +165,7 @@ function fakeLookDriver(): FakeLookRun {
         throw new Error(`unused: ${path}`);
       },
       destroy: async () => {},
-    },
+    } as AgentExecutor),
   };
 }
 
@@ -564,7 +565,7 @@ function fakeFinaliser(
     },
     destroy: async () => {},
   };
-  return { executor, commands, pulled };
+  return { executor: withBoundedReads(executor), commands, pulled };
 }
 
 test("the finaliser stores a strip as a temporary recording bound to the run and the tree it observed", async () => {

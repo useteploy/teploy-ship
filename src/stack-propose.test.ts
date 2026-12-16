@@ -14,6 +14,7 @@ import type { ShipRuntime } from "./runtime.js";
 import { proposeFromExecutor, proposeFromRead, readRepoInputs, readinessDigestOf, renderProposal, stackDetectEnabled } from "./stack-propose.js";
 import { recipeFromDetection } from "./stack-recipe.js";
 import { detectStack } from "./stack-detect.js";
+import { parseBoundedRead } from "./bounded-read.js";
 
 /**
  * Every tree below is written to a real temp directory and read through a real
@@ -231,8 +232,16 @@ test("oversize lockfile is hashed by size marker, oversize manifest is not parse
 test("nothing from the repository is executed: only the two fixed reads reach the executor", async () => {
   const { root, executor } = await materialise({ ...NODE_PNPM, "touch-me.sh": "touch EXECUTED\n" });
   const commands: string[] = [];
+  const reads: string[] = [];
   const spy: AgentExecutor = {
-    exec: (command, options) => { commands.push(command); return executor.exec(command, options); },
+    // The bounded file reads (bounded-read.ts) are fixed dd|base64 commands
+    // over a quoted path; they are counted apart from the listing.
+    exec: (command, options) => {
+      const read = parseBoundedRead(command);
+      if (read !== undefined) reads.push(read.path);
+      else commands.push(command);
+      return executor.exec(command, options);
+    },
     putFile: () => { throw new Error("detection must not write"); },
     getFile: (path) => executor.getFile(path),
     destroy: () => executor.destroy(),
@@ -244,6 +253,7 @@ test("nothing from the repository is executed: only the two fixed reads reach th
     const proposed = Object.values((await proposeFromExecutor(spy)).detection.proposals).map((x) => x?.command ?? "");
     assert.ok(proposed.length > 0);
     assert.equal(commands.length, 2, "one listing per proposeFromExecutor call, nothing else");
+    assert.ok(reads.length > 0 && !reads.includes("touch-me.sh"), `only manifests are read: ${JSON.stringify(reads)}`);
     for (const c of proposed) assert.ok(!commands.some((ran) => ran.includes(c)), `proposed command ${c} was run`);
     const check = await executor.exec("test -e EXECUTED && echo yes || echo no");
     assert.equal(check.stdout.trim(), "no");
