@@ -3,6 +3,7 @@ import type { AgentExecutor } from "@neutron-build/agents";
 import { isWebm, LOOK_IMAGE_DATA_CLASS, RECORDING_DATA_CLASS } from "./artifacts.js";
 import { frameUntrusted } from "./guard.js";
 import { hardenedGitScript, shellQuote } from "./git-hardened.js";
+import { gitOutsideSandbox, outsideClone, outsideDefaultBranch, outsideFetch, outsidePush } from "./git-outside.js";
 import { forgeFetch } from "./forge-egress.js";
 import { publishLimitsFromEnv, screenPublication } from "./publish-policy.js";
 import type { PublishLimits, PublishScreen } from "./publish-policy.js";
@@ -15,12 +16,16 @@ import type { PublishLimits, PublishScreen } from "./publish-policy.js";
  * are argv-exec'd; on a local executor the push URL is briefly visible in
  * the process list — acceptable for the trusted-local path.)
  *
- * "Harness-side" is about who ISSUES the command, not where it runs: every
- * one of them executes in the workspace the agent controls. So each clone,
- * fetch and push that carries the credential goes through `credentialedGit`
- * below — the hardened invocation in git-hardened.ts, which never reads the
- * workspace's git configuration or hooks — and no other git command shares a
- * shell with it (SHIP-02).
+ * WHERE THE CREDENTIAL IS USED (SHIP-02 tier 2, 2026-12). By default every
+ * clone, fetch and push that carries the credential runs on the WORKER, in a
+ * staging repository the harness owns, and objects reach the workspace as
+ * git bundles over the executor's file API (git-outside.ts): nothing in the
+ * agent's container — no environment, no argv, no file — ever holds the
+ * token. SHIP_GIT_OUTSIDE_SANDBOX=off restores the in-container path, where
+ * each credentialed command goes through `credentialedGit` below — the
+ * hardened invocation in git-hardened.ts, which never reads the workspace's
+ * git configuration or hooks — and no other git command shares a shell with
+ * it (tier 1).
  */
 
 /**
@@ -257,6 +262,37 @@ async function credentialedGit(executor: AgentExecutor, ref: RepoRef, token: str
 }
 
 /**
+ * Fetch each branch from the remote into `refs/remotes/origin/<branch>`
+ * (depth 50) — on the worker (git-outside.ts) or, with
+ * SHIP_GIT_OUTSIDE_SANDBOX=off, with the hardened git in the workspace.
+ */
+async function fetchBranches(executor: AgentExecutor, ref: RepoRef, token: string, branches: string[]): Promise<void> {
+  const safe = branches.map((b) => assertGitSafe("branch", b));
+  if (gitOutsideSandbox()) {
+    await outsideFetch(executor, ref, token, safe.map((b) => ({ from: `refs/heads/${b}`, to: `refs/remotes/origin/${b}` })), { depth: 50 });
+    return;
+  }
+  for (const b of safe) await credentialedGit(executor, ref, token, `ship_git fetch --depth 50 "$SHIP_GIT_URL" +refs/heads/${b}:refs/remotes/origin/${b} 2>&1`);
+}
+
+/**
+ * Push `sha` to `refs/heads/<branch>` (with lease when given). The target is
+ * always the URL on record, handed in as `ref`; the commit is pushed by the
+ * sha the harness read, never by a ref of the workspace's.
+ */
+async function pushCommit(executor: AgentExecutor, ref: RepoRef, token: string, options: { sha: string; branch: string; lease?: string; bases?: string[] }): Promise<void> {
+  const sha = assertGitSafe("sha", options.sha);
+  const branch = assertGitSafe("branch", options.branch);
+  const lease = options.lease !== undefined ? assertGitSafe("sha", options.lease) : undefined;
+  if (gitOutsideSandbox()) {
+    await outsidePush(executor, ref, token, { sha, branch, ...(lease !== undefined ? { lease } : {}), bases: (options.bases ?? []).map((b) => assertGitSafe("branch", b)) });
+    return;
+  }
+  const withLease = lease !== undefined ? `--force-with-lease=refs/heads/${branch}:${lease} ` : "";
+  await credentialedGit(executor, ref, token, `ship_git push ${withLease}"$SHIP_GIT_URL" ${sha}:refs/heads/${branch} 2>&1`);
+}
+
+/**
  * Refresh a warm clone's default branch from the remote and point
  * `refs/remotes/origin/HEAD` at it — the fetch half of every warm reuse.
  *
@@ -267,6 +303,13 @@ async function credentialedGit(executor: AgentExecutor, ref: RepoRef, token: str
  * checked again by `assertGitSafe` where the caller reads it back.
  */
 async function refreshOrigin(executor: AgentExecutor, ref: RepoRef, token: string): Promise<void> {
+  if (gitOutsideSandbox()) {
+    const branch = assertGitSafe("branch", await outsideDefaultBranch(ref, token));
+    await outsideFetch(executor, ref, token, [{ from: `refs/heads/${branch}`, to: `refs/remotes/origin/${branch}` }], { depth: 50 });
+    await git(executor, `git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/${branch}`);
+    await executor.exec(`git remote set-url origin ${shellQuote(ref.cloneUrl)} >/dev/null 2>&1`, { timeoutMs: 60_000 }).catch(() => undefined);
+    return;
+  }
   await credentialedGit(
     executor,
     ref,
@@ -294,6 +337,10 @@ async function refreshOrigin(executor: AgentExecutor, ref: RepoRef, token: strin
  * recorded limitation (AUDIT_OPEN.md, S01 Git credential placement).
  */
 async function cloneCredentialFree(executor: AgentExecutor, ref: RepoRef, token: string): Promise<void> {
+  if (gitOutsideSandbox()) {
+    await outsideClone(executor, ref, token);
+    return;
+  }
   // The workspace is empty here (clone refuses anything else), so there is no
   // local config or hook to distrust yet; the hardened git still runs with the
   // scrubbed environment, no global config and the transport allow-list.
@@ -470,13 +517,26 @@ export async function checkoutRepoAtSha(
   // Both fetches are best effort: the checkout below is what decides whether
   // the recorded commit arrived, and it fails naming the sha if it did not
   // (the branch was deleted on the remote and the forge refuses sha fetches).
-  await credentialedGit(
-    executor,
-    source,
-    sourceToken,
-    (sourceBranch !== undefined ? `ship_git fetch --depth 50 "$SHIP_GIT_URL" ${sourceBranch} 2>&1 || true; ` : "") +
-      `ship_git fetch --depth 50 "$SHIP_GIT_URL" ${sha} 2>&1 || true`,
-  );
+  if (gitOutsideSandbox()) {
+    await outsideFetch(
+      executor,
+      source,
+      sourceToken,
+      [
+        ...(sourceBranch !== undefined ? [{ from: `refs/heads/${sourceBranch}`, to: `refs/ship/fork-source/${sourceBranch}` }] : []),
+        { from: sha, to: `refs/ship/fork-point/${sha}` },
+      ],
+      { depth: 50, bestEffort: true },
+    ).catch(() => undefined);
+  } else {
+    await credentialedGit(
+      executor,
+      source,
+      sourceToken,
+      (sourceBranch !== undefined ? `ship_git fetch --depth 50 "$SHIP_GIT_URL" ${sourceBranch} 2>&1 || true; ` : "") +
+        `ship_git fetch --depth 50 "$SHIP_GIT_URL" ${sha} 2>&1 || true`,
+    );
+  }
   // Its own exec: a checkout reads the workspace's config and hooks, and must
   // not share a shell with the credential.
   await git(executor, `git checkout -B ${branch} ${sha}`, 300_000);
@@ -531,7 +591,7 @@ export async function setupStackedRepo(
   // published diff count from. The checkout then stands on the RECORDED sha,
   // not the branch tip: the tip may have moved since enqueue, and the rebase
   // contract is "commits above the recorded head are this stack's own".
-  await credentialedGit(executor, ref, token, `ship_git fetch --depth 50 "$SHIP_GIT_URL" +refs/heads/${branch}:refs/remotes/origin/${branch} 2>&1`);
+  await fetchBranches(executor, ref, token, [branch]);
   await git(executor, `git checkout -B ${work} ${sha}`, 300_000);
   return { branch: work, base: branch };
 }
@@ -545,6 +605,16 @@ export async function setupStackedRepo(
  */
 export async function recordBaseSha(executor: AgentExecutor, ref: RepoRef, token: string, checkout: RepoCheckout): Promise<RepoCheckout> {
   const base = assertGitSafe("base", checkout.base);
+  if (gitOutsideSandbox()) {
+    try {
+      // The worker's own answer: the sha it fetched from the remote, not a
+      // value read back from the workspace.
+      const [sha] = await outsideFetch(executor, ref, token, [{ from: `refs/heads/${base}`, to: `refs/remotes/origin/${base}` }], { depth: 50, bestEffort: true });
+      return sha !== undefined ? { ...checkout, baseSha: sha } : checkout;
+    } catch {
+      return checkout;
+    }
+  }
   try {
     // Read back through the hardened git as well: the answer is a ref value,
     // and asking the workspace's own git for it would run in this shell.
@@ -629,7 +699,7 @@ export async function commitAndPush(
   // forge named for the PR — and is handed to the hardened git as the only
   // remote it has. The commit is pushed by the sha just read, not by `HEAD`:
   // the hardened git has no work tree and no HEAD of the workspace's to read.
-  await credentialedGit(executor, target, targetToken, `ship_git push "$SHIP_GIT_URL" ${assertGitSafe("sha", sha)}:refs/heads/${assertGitSafe("branch", checkout.branch)} 2>&1`);
+  await pushCommit(executor, target, targetToken, { sha, branch: checkout.branch, bases: [checkout.base] });
   return { kind: "pushed", sha, ...(screen !== undefined && screen.warnings.length > 0 ? { screen } : {}) };
 }
 
@@ -1030,7 +1100,7 @@ export async function setupRepoForPr(
   // credential-free exec (the shape reuseRepoForPr already has). The hardened
   // git has no work tree, so it would not refuse to move a branch that is
   // checked out here; `checkout -B` moves the branch AND the tree together.
-  await credentialedGit(executor, source, sourceToken, `ship_git fetch --depth 50 "$SHIP_GIT_URL" +refs/heads/${checkout.branch}:refs/remotes/origin/${checkout.branch} 2>&1`);
+  await fetchBranches(executor, source, sourceToken, [checkout.branch]);
   await git(executor, `git checkout --no-track -B ${checkout.branch} refs/remotes/origin/${checkout.branch}`, 300_000);
   return checkout;
 }
@@ -1059,7 +1129,7 @@ export async function reuseRepoForPr(
   // is the fork for a fork PR, same as the cold path.
   const source = checkout.headRepo !== undefined ? parseRepoUrl(checkout.headRepo) : ref;
   const sourceToken = checkout.headRepo !== undefined ? (options.headToken ?? "") : token;
-  await credentialedGit(executor, source, sourceToken, `ship_git fetch --depth 50 --prune origin +refs/heads/${checkout.branch}:refs/remotes/origin/${checkout.branch} 2>&1`);
+  await fetchBranches(executor, source, sourceToken, [checkout.branch]);
   // The agent-facing remote stays the base repository's credential-free URL.
   await executor.exec(`git remote set-url origin ${shellQuote(ref.cloneUrl)} >/dev/null 2>&1`, { timeoutMs: 60_000 }).catch(() => undefined);
   // Drop the previous turn's tree before resetting: an unmergeable local
@@ -1514,16 +1584,25 @@ export async function rebaseOntoBase(
 ): Promise<RebaseOutcome> {
   const { ref, token, checkout } = options;
   let before: string;
+  // What the rebase goes onto: the sha the worker fetched (outside the
+  // sandbox), or FETCH_HEAD on the in-container path.
+  let onto = "FETCH_HEAD";
   try {
     before = await git(executor, "git rev-parse HEAD");
-    await credentialedGit(executor, ref, token, `ship_git fetch "$SHIP_GIT_URL" ${assertGitSafe("base", checkout.base)} 2>&1`);
+    if (gitOutsideSandbox()) {
+      const baseBranch = assertGitSafe("base", checkout.base);
+      const [sha] = await outsideFetch(executor, ref, token, [{ from: `refs/heads/${baseBranch}`, to: `refs/remotes/origin/${baseBranch}` }], { depth: 50 });
+      onto = assertGitSafe("sha", sha!);
+    } else {
+      await credentialedGit(executor, ref, token, `ship_git fetch "$SHIP_GIT_URL" ${assertGitSafe("base", checkout.base)} 2>&1`);
+    }
   } catch (error) {
     return { kind: "failed", reason: error instanceof Error ? error.message : String(error) };
   }
-  const base = await git(executor, "git rev-parse FETCH_HEAD").catch(() => "");
-  const ancestor = await executor.exec("git merge-base --is-ancestor FETCH_HEAD HEAD", { timeoutMs: 60_000 });
+  const base = await git(executor, `git rev-parse ${onto}`).catch(() => "");
+  const ancestor = await executor.exec(`git merge-base --is-ancestor ${onto} HEAD`, { timeoutMs: 60_000 });
   if (ancestor.exitCode === 0) return { kind: "up-to-date", sha: before };
-  const rebase = await executor.exec("git rebase FETCH_HEAD 2>&1", { timeoutMs: 300_000 });
+  const rebase = await executor.exec(`git rebase ${onto} 2>&1`, { timeoutMs: 300_000 });
   if (rebase.exitCode !== 0) {
     const unmerged = await executor.exec("git diff --name-only --diff-filter=U", { timeoutMs: 60_000 });
     const files = unmerged.exitCode === 0 ? unmerged.stdout.split("\n").map((l) => l.trim()).filter((l) => l !== "") : [];
@@ -1533,12 +1612,7 @@ export async function rebaseOntoBase(
   }
   try {
     const sha = await git(executor, "git rev-parse HEAD");
-    await credentialedGit(
-      executor,
-      ref,
-      token,
-      `ship_git push --force-with-lease=refs/heads/${checkout.branch}:${assertGitSafe("sha", before)} "$SHIP_GIT_URL" ${assertGitSafe("sha", sha)}:refs/heads/${assertGitSafe("branch", checkout.branch)} 2>&1`,
-    );
+    await pushCommit(executor, ref, token, { sha, branch: checkout.branch, lease: before, bases: [checkout.base] });
     return { kind: "rebased", sha, base };
   } catch (error) {
     // Put the branch back so a retry starts from the recorded state.
@@ -1621,8 +1695,8 @@ export async function rebaseStackedOnto(
     before = await git(executor, "git rev-parse HEAD");
     // The branch first (its head is the expected-heads value), then the new
     // base — a bare fetch leaves each at FETCH_HEAD, so the order is load-bearing.
-    await credentialedGit(executor, ref, token, `ship_git fetch --depth 50 "$SHIP_GIT_URL" +refs/heads/${headBranch}:refs/remotes/origin/${headBranch} 2>&1`);
-    await credentialedGit(executor, ref, token, `ship_git fetch --depth 50 "$SHIP_GIT_URL" +refs/heads/${onto}:refs/remotes/origin/${onto} 2>&1`);
+    await fetchBranches(executor, ref, token, [headBranch]);
+    await fetchBranches(executor, ref, token, [onto]);
   } catch (error) {
     return { kind: "failed", reason: error instanceof Error ? error.message : String(error) };
   }
@@ -1661,12 +1735,7 @@ export async function rebaseStackedOnto(
       const retargeted = await retargetPullRequest(ref, token, options.pr, onto, options.fetchImpl);
       if (!retargeted.ok) throw new Error(`the rebase succeeded but the retarget failed (the pull request keeps its base): ${retargeted.reason}`);
     }
-    await credentialedGit(
-      executor,
-      ref,
-      token,
-      `ship_git push --force-with-lease=refs/heads/${headBranch}:${assertGitSafe("sha", before)} "$SHIP_GIT_URL" ${assertGitSafe("sha", sha)}:refs/heads/${headBranch} 2>&1`,
-    );
+    await pushCommit(executor, ref, token, { sha, branch: headBranch, lease: before, bases: [onto] });
     const ontoSha = await git(executor, `git rev-parse --verify refs/remotes/origin/${onto}^{commit}`).catch(() => "");
     return { kind: "rebased", sha, base: onto, ...(/^[0-9a-f]{40,64}$/.test(ontoSha) ? { baseSha: ontoSha } : {}) };
   } catch (error) {

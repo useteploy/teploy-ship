@@ -43,8 +43,11 @@ same change. Identifiers (S-1 … S-12) are the audit's.
   QUICKSTART and TROUBLESHOOTING no longer recommend a `ufw` rule, which does
   not gate a Docker-published port.
 - **S-5 — `SHIP_GIT_TOKEN_ORIGIN`** binds the single `SHIP_GIT_TOKEN` to one
-  origin; bound, it is refused everywhere else and the refusal names
-  `SHIP_GIT_TOKENS`. Unbound, behaviour is unchanged. A malformed value binds
+  origin; bound, an allowlisted repository on any other origin gets no
+  credential (review fix: no longer an exception), and the binding never adds
+  to the allowlist (review fix: it used to widen `…/myorg` to the whole
+  origin). Unbound, behaviour is unchanged, with a startup warning when one
+  token reaches several origins. A malformed value binds
   the token to nothing (fail closed). `src/repo-policy.test.ts`.
 - **S-6 — webhook replay.** GitHub, Forgejo and Observe receivers claim the
   signed bytes as well as the unsigned delivery id, as the Linear receiver
@@ -75,72 +78,86 @@ same change. Identifiers (S-1 … S-12) are the audit's.
   against a Debian 13 image: it passes clean and fails on each of the three
   conditions.
 
-**Still open — SHIP-02 tier 2: credentialed git inside the agent's container.**
-Tier 1 (2026-11-14, `src/git-hardened.ts`) holds: the workspace's config and
-hooks never run under the credential. What remains is the container and the
-uid being the agent's, and no in-container change can close it:
+**Independent review of these fixes (2026-12-15) — all fixed in code on the same branch.**
 
-- the sandbox daemon starts every exec as `sh -c` (a timeout wrapper around a
-  second `sh -c`) and passes a per-exec environment as a docker `--env-file`,
-  so the credential is in the *initial* environment of four processes — the
-  outer `sh`, `timeout`, the inner `sh` and `git` — for the life of the step,
-  readable from `/proc/<pid>/environ` by anything the agent left running;
-- the daemon resolves `sh` through the image `PATH`. The image change above is
-  what makes that `/bin/sh`; it is a property of the image, not of the
-  script;
-- the shadow directory is `mktemp -d` under the same uid, so it is the
-  agent's to read;
-- `SHIP_GIT_CREDENTIAL=argv` puts the token on a command line, which is
-  world-readable. Env mode is the default; do not opt out.
+- *Allowlist widening (Medium):* `SHIP_GIT_TOKEN_ORIGIN` no longer seeds the
+  allowlist, and a `SHIP_GIT_TOKENS` origin no longer widens a narrower
+  `SHIP_REPO_ALLOWLIST` entry for the same origin (`src/repo-policy.test.ts`).
+- *Live `teploy.yml` bind (Medium):* `bind:` is the server's tailnet address;
+  `deploy/host/docker-wait-for-tailscale.conf` is the docker.service drop-in
+  for the reboot order (install it on the box BEFORE deploying);
+  `scripts/teploy-config.test.mjs`.
+- *Preview target (Medium):* `pinPreviewConfig` replaces every `teploy.*`
+  config in the preview worktree with the operator checkout's before
+  `teploy build` (`src/deploy.test.ts`).
+- *Credentialed git in the container (High):* below.
+- *Lows:* atomic session-key write; unique index on
+  `ship_web_sessions.session_hash` (PostgreSQL); capped login buckets;
+  webhooks refuse payloads older than the delivery TTL and release claims on
+  failure (the file ledger now remembers the whole TTL);
+  `http.followRedirects=false`; `/events` closes on revocation.
 
-Plan, in the order it should land:
+**SHIP-02 tier 2 — credentialed git moved out of the agent's container (fixed in code 2026-12-15, live proof owed).**
+`src/git-outside.ts`, default on (`SHIP_GIT_OUTSIDE_SANDBOX`). Every clone,
+fetch and push that carries the forge credential now runs on the WORKER, in a
+staging repository Ship owns (`SHIP_GIT_STAGING_DIR`, default
+`<state>/git-staging/<sha256(clone URL)>`, 0700), through the same tier-1
+`hardenedGitScript`. Objects cross as git bundles over the executor's
+existing `putFile`/`getFile`:
 
-1. **A staging repository the harness owns.** Per run, a bare repository
-   under the worker's state directory (`git-staging/<runId>`, 0700, created
-   and configured by the harness, no worktree, no hooks, deleted when the run
-   ends and swept at worker start the way stale preview checkouts are). Every
-   credentialed command runs there, on the worker, through the same
-   `hardenedGitScript` — which now shadows a directory the agent cannot reach
-   at all.
-2. **Bundles through the executor.** The executor already has `putFile` and
-   `getFile`; nothing credentialed needs a new channel.
-   - *Fetch (clone, warm reuse, PR head, rebase):* the worker runs the
-     credentialed `git fetch --depth N <forge> <branch>` into staging, writes
-     a bundle (`git bundle create`, no prerequisites), `putFile`s it into the
-     workspace, and the sandbox runs a credential-free `git fetch <bundle>`
-     plus the existing checkout.
-   - *Push:* the sandbox writes `git bundle create <base>..HEAD`
-     (credential-free; `base` is the recorded `baseSha`, so the bundle holds
-     only the run's commits), `getFile` returns it, the worker fetches it
-     into staging, verifies the ref names and SHAs it names with
-     `assertGitSafe`, and pushes `<sha>:refs/heads/ship/<run>` with
-     `--force-with-lease` exactly as today.
-3. **Guards.** A bundle size ceiling (start at 256 MiB; over it, the run
-   fails with "repository too large to publish from outside the sandbox"
-   rather than falling back to the in-container path, which must stay
-   reachable only through an explicit flag). `git bundle verify` before any
-   fetch. `getFile` returns bytes in memory: stream them to the staging file
-   immediately and measure the real ceiling against the daemon's file API on
-   a large repository before choosing the number.
-4. **No new step.** `repo-setup`, `repo-push`, `repo-pr` keep their names and
-   order, so the upgrade fence (`src/step-fingerprint.ts`) is untouched and a
-   run parked mid-flight replays. Only the executor calls inside the existing
-   steps change. If a flag is wanted for the rollout, materialise it into the
-   run input at enqueue like every other optional behaviour.
-5. **Rollout.** Behind `SHIP_GIT_OUTSIDE_SANDBOX=on` first; one live
-   clone → push → rebase through the real sandbox on a private Forgejo
-   repository and on GitHub (the tier-1 "owed" item, still owed); then
-   default on, then delete the in-container credentialed path and
-   `SHIP_GIT_CREDENTIAL`.
-6. **What it does not change.** The worker would then run `git` over
-   agent-authored objects — the same trust a forge has receiving a push, and
-   less than the worker has today running `teploy build` on the agent's
-   branch. The pr-watch forge calls already run on the worker.
+- *fetch / clone / warm reuse / PR head / fork point / base sha:* the worker
+  fetches (depth 50) into staging, bundles exactly what the workspace lacks
+  (the workspace's own ref tips are the exclusions; staging's shallow
+  boundary travels with it), and the workspace runs a credential-free
+  `git fetch <bundle>`. The resulting ref is checked against the sha the
+  worker fetched, and callers use the worker's sha (`recordBaseSha`, the
+  rebase target) — no longer a value read back from the workspace.
+  A clone is `git init` + that fetch + checkout, and still refuses a
+  non-empty directory as `git clone` did.
+- *push / rebase force-with-lease:* the workspace (credential-free) bundles
+  `<sha> --not <every tip staging holds>`; the worker size-checks it
+  (`SHIP_GIT_BUNDLE_MAX_BYTES`, 256 MiB, before and after `getFile`),
+  `bundle verify`s it, requires it to name exactly the sha the harness read,
+  fetches it into staging with `transfer.fsckObjects`, and pushes that sha.
+- No step names changed (`repo-setup`, `repo-push`, `repo-pr`), so the
+  upgrade fence is untouched. The worker sweeps staging repositories unused
+  for 7 days at start, and logs a warning when the switch is off.
 
-Until it lands, the 2026-11-14 advice stands: a fine-grained single-repository
-token (contents + pull requests) and a protected default branch, so the worst
-a captured token does is push a branch to the one repository the run was
-already allowed to push to.
+Pinned by `src/git-hardened.test.ts` (all 26 rigged workspaces now run in
+both modes against a forge that requires the credential; on the default path
+no workspace exec carries the credential in its environment or argv — fails
+on the old code) and `src/git-outside.test.ts` (end-to-end clone → commit →
+push with no credentialed git in the workspace and no transfer files left;
+incremental fetch sends only new objects; a workspace that moves the fetched
+ref, or swaps the push bundle, is caught; the size cap; the sweep).
+
+What this does NOT close, and what is owed:
+
+- **Live proof owed:** one clone → push → rebase → follow-up through the real
+  sandbox daemon on a private Forgejo repository and on GitHub. The daemon's
+  file API was not exercised with multi-MiB binary bundles here; measure the
+  real ceiling on a large repository before trusting the 256 MiB default.
+- Behaviour changes: the workspace no longer receives tags (fetches are
+  `--no-tags`); a fetch whose new commits' parents lie beyond the
+  workspace's shallow boundary fails at the bundle's prerequisites where an
+  in-container fetch would have negotiated (rare: a branch forked >50
+  commits back); a workspace cloned in-container before the upgrade (a warm
+  volume) may share no tips with staging — the push then fails verification
+  naming missing history rather than pushing. A cold run fixes all three.
+- `SHIP_GIT_OUTSIDE_SANDBOX=off` keeps the old in-container path reachable
+  (and `SHIP_GIT_CREDENTIAL=argv` with it). Delete both after the live proof.
+- Staging is locked per process only; two worker processes sharing one state
+  directory could race a staging repository's shallow file (one fails and
+  the run retries). The live deployment runs one worker.
+- The worker now runs git over agent-authored objects (a pushed bundle) —
+  the trust any forge gives a pusher, less than `teploy build` on the agent's
+  branch already gets. The forge-API calls (PR, comments) already ran on the
+  worker.
+- A local executor still shares the worker's uid (SHIP-07); this change is
+  about sandbox executors.
+
+Until the live proof, the 2026-11-14 advice still stands as defence in
+depth: a fine-grained single-repository token and a protected default branch.
 
 **Still open — the rest of the audit.**
 
@@ -154,7 +171,7 @@ already allowed to push to.
 | S-11 | Sealed harness credentials use AES-256-GCM with a plain SHA-256 key and no AAD. | HKDF with a salt, and the row id as AAD. A format change: old rows need re-sealing or a read-both migration. |
 | S-12 | Dashboard traffic over tailnet HTTP. | `tailscale serve` — documented in DEPLOY.md, "Dashboard exposure"; an operator step, not code. |
 | Audit SHIP-K (5) | "Run logs are served unredacted" — not reproduced: the status, content and live views scrub (`web/src/lib/run-read.test.ts`, `run-access.test.ts`). | Ask the auditor which surface was seen. If it is the admin-only artifact download, that is by design and should be said in the docs. |
-| `src/join.ts` preflight | The forge check iterates `SHIP_REPO_ALLOWLIST` origins only, so a deployment that names its forges through `SHIP_GIT_TOKENS` (or the new `SHIP_GIT_TOKEN_ORIGIN`) is told "no forge to check". | Derive the origins from `effectiveAllowlist` instead of the raw variable. |
+| `src/join.ts` preflight | The forge check iterates `SHIP_REPO_ALLOWLIST` origins only, so a deployment that names its forges through `SHIP_GIT_TOKENS` (or `SHIP_GIT_TOKEN_ORIGIN`, which since the review no longer joins the allowlist) is told "no forge to check". | Derive the origins from `forgeOrigins` (worker.ts) instead of the raw variable. |
 | teploy-sandbox daemon | `AUDIT_WRITE` is kept for non-root runs only so sudo stays quiet (`internal/run/runtime.go`), and the integration test asserts the run user can `sudo`. | With no sudo in Ship's images, drop the capability and the assertion in the daemon repo. |
 
 **Deploy-time steps for the live instance** are in DEPLOY.md ("Rotating the

@@ -22,6 +22,7 @@ import { harnessCredentialResolver } from "./harness-credentials.js";
 import { acpAdapters } from "./harness-acp.js";
 import { isAskEvent, pendingQuestion } from "./ask.js";
 import { hostRunner, previewTargetFromEnv, sweepStalePreviewCheckouts } from "./deploy.js";
+import { gitOutsideSandbox, sweepGitStaging } from "./git-outside.js";
 import type { CommandRunner } from "./deploy.js";
 import { parseSupersededMark, previewSupersededKey } from "./preview-supersede.js";
 import { telemetryTargetFromEnv } from "./observe.js";
@@ -2321,6 +2322,18 @@ export function startWorker(options: WorkerOptions): {
         if (sweep.removed.length > 0) log(`[worker] preview sweep: ${sweep.removed.length} removed, ${sweep.kept.length} kept`);
       })
       .catch((error) => log(`[worker] preview sweep: ${error instanceof Error ? error.message : String(error)}`));
+  }
+
+  // SHIP-02 tier 2: the worker-side git staging repositories (git-outside.ts)
+  // are a cache; one unused for a week is removed and re-created on next use.
+  if (gitOutsideSandbox()) {
+    void sweepGitStaging()
+      .then((removed) => {
+        if (removed.length > 0) log(`[worker] git staging sweep: removed ${removed.length} unused staging repositories`);
+      })
+      .catch((error) => log(`[worker] git staging sweep: ${error instanceof Error ? error.message : String(error)}`));
+  } else {
+    log("[worker] WARNING: SHIP_GIT_OUTSIDE_SANDBOX=off — credentialed git runs inside the agent's container, where the token is readable from /proc (SHIP-02)");
   }
 
   // Approved delivery execution (Package B, S14): one operator-approved

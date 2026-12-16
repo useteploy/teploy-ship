@@ -1,3 +1,4 @@
+import { mkdtempSync } from "node:fs";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -11,6 +12,9 @@ import { LocalExecutor, type AgentExecutor } from "@neutron-build/agents";
 
 import { commitAndPush, gitCredential, parseRepoUrl, rebaseOntoBase, recordBaseSha, reuseRepo, setupRepo, type RepoRef } from "./git.js";
 import { HARDENED_REFUSAL_EXIT, hardenedGitScript } from "./git-hardened.js";
+
+// SHIP-02 tier 2: the worker-side staging repositories go somewhere disposable.
+process.env.SHIP_GIT_STAGING_DIR ??= mkdtempSync(join(tmpdir(), "ship-git-staging-"));
 
 /**
  * SHIP-02 tier 1. A forge that REQUIRES the credential (git's smart HTTP
@@ -326,8 +330,30 @@ async function checkedOut(r: Rig): Promise<{ checkout: Awaited<ReturnType<typeof
   return { checkout: await recordBaseSha(r.work, r.forge.ref, TOKEN, await setupRepo(r.work, { ref: r.forge.ref, token: TOKEN, runId: "run-1" })) };
 }
 
-for (const hostile of HOSTILE) {
-  test(`SHIP-02: ${hostile.name} — the token reaches the forge and nothing the workspace controls`, { skip: SKIP }, async () => {
+/** Run `fn` with SHIP_GIT_OUTSIDE_SANDBOX set to `mode` (undefined = the default, outside). */
+async function inMode<T>(mode: string | undefined, fn: () => Promise<T>): Promise<T> {
+  const was = process.env.SHIP_GIT_OUTSIDE_SANDBOX;
+  if (mode === undefined) delete process.env.SHIP_GIT_OUTSIDE_SANDBOX;
+  else process.env.SHIP_GIT_OUTSIDE_SANDBOX = mode;
+  try {
+    return await fn();
+  } finally {
+    if (was === undefined) delete process.env.SHIP_GIT_OUTSIDE_SANDBOX;
+    else process.env.SHIP_GIT_OUTSIDE_SANDBOX = was;
+  }
+}
+
+/** SHIP-02 tier 2: on the default path no command the workspace runs is handed the credential at all. */
+function assertNothingCredentialedInWorkspace(r: Rig, label: string): void {
+  for (const call of r.work.calls) {
+    const env = JSON.stringify(call.env ?? {});
+    assert.ok(!env.includes(BASIC) && !env.includes(TOKEN), `${label}: a workspace exec was handed the credential in its environment: ${call.command.slice(0, 120)}`);
+    assert.ok(!call.command.includes(TOKEN) && !call.command.includes(BASIC), `${label}: the credential is on a workspace command line`);
+  }
+}
+
+for (const [mode, label] of [[undefined, "outside the sandbox"], ["off", "in-container (tier 1)"]] as const) for (const hostile of HOSTILE) {
+  test(`SHIP-02: ${hostile.name} — the token reaches the forge and nothing the workspace controls [${label}]`, { skip: SKIP }, () => inMode(mode, async () => {
     const r = await rig("git-hardened");
     try {
       const { checkout } = await checkedOut(r);
@@ -368,7 +394,10 @@ for (const hostile of HOSTILE) {
       // A rigged workspace can break ITS OWN rebase (a filter or hook that
       // exits 1 does); what it cannot do is see the credential. The fetch is
       // the hardened half and must have happened either way.
-      assert.equal((await r.work.exec("git rev-parse FETCH_HEAD")).stdout.trim(), await remoteSha(r, "main"), `the hardened fetch brought the new base (${JSON.stringify(rebased)})`);
+      // Outside the sandbox the fetch lands in the remote-tracking ref (the
+      // harness rebases onto the sha it fetched); in-container in FETCH_HEAD.
+      const fetchedRef = mode === undefined ? "refs/remotes/origin/main" : "FETCH_HEAD";
+      assert.equal((await r.work.exec(`git rev-parse ${fetchedRef}`)).stdout.trim(), await remoteSha(r, "main"), `the hardened fetch brought the new base (${JSON.stringify(rebased)})`);
       if (rebased.kind === "rebased") assert.equal(rebased.sha, await remoteSha(r, checkout.branch), "the rebased commit was force-pushed");
       assertNoLeak(r, "rebase");
 
@@ -379,10 +408,11 @@ for (const hostile of HOSTILE) {
       assertNoLeak(r, "warm reuse");
       assert.equal(r.evil.requests.length, 0, "nothing was sent to the other server");
       assertCallDiscipline(r, hostile.name);
+      if (mode === undefined) assertNothingCredentialedInWorkspace(r, hostile.name);
     } finally {
       await close(r);
     }
-  });
+  }));
 }
 
 test("SHIP-02: GIT_* variables and a global gitconfig in the executor's environment are not inherited", { skip: SKIP }, async () => {
