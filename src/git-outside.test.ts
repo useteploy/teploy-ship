@@ -315,15 +315,19 @@ test("tier 2: a stale-lock takeover that would move someone else's fresh lock pu
   const path = join(dir, "x.lock");
   writeFileSync(path, "stale\n");
   const judged = statSync(path).ino;
-  // Another waiter took the stale one over first and made its own.
+  // Another waiter took the stale one over first and made its own. On ext4
+  // the fresh file often gets the stale one's inode number back, so the
+  // content (a unique token per lock) is what tells them apart.
   rmSync(path);
   writeFileSync(path, "fresh holder\n");
-  assert.notEqual(statSync(path).ino, judged);
-  assert.equal(await takeOverStaleLock(path, judged), false);
+  assert.equal(await takeOverStaleLock(path, judged, "stale\n"), false);
   assert.equal(readFileSync(path, "utf8"), "fresh holder\n", "the live lock is back in place");
   assert.deepEqual(readdirSync(dir), ["x.lock"], "nothing left aside");
+  // Same inode, different content (what ext4 inode reuse looks like): still put back.
+  assert.equal(await takeOverStaleLock(path, statSync(path).ino, "stale\n"), false);
+  assert.equal(readFileSync(path, "utf8"), "fresh holder\n");
   // The lock actually judged is taken over.
-  assert.equal(await takeOverStaleLock(path, statSync(path).ino), true);
+  assert.equal(await takeOverStaleLock(path, statSync(path).ino, "fresh holder\n"), true);
   assert.deepEqual(readdirSync(dir), []);
 });
 

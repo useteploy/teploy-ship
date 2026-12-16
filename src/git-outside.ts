@@ -208,17 +208,22 @@ export function lockHolderGone(held: string, here = lockHost()): boolean {
 
 /**
  * Take over the stale lock at `path` that was judged stale while it had
- * inode `judgedIno`. The rename aside is atomic, but between judging and
- * renaming another waiter may already have taken the stale lock over and
- * made a fresh one: if what was moved is not the inode judged, it is put
- * back (a hard link restores the same file) and the caller retries.
+ * inode `judgedIno` and content `judgedContent`. The rename aside is atomic,
+ * but between judging and renaming another waiter may already have taken the
+ * stale lock over and made a fresh one: if what was moved is not the file
+ * judged, it is put back (a hard link restores the same file) and the caller
+ * retries. The inode alone is not enough: ext4 commonly hands a just-freed
+ * inode number to the next file created, so the fresh lock can carry the
+ * stale one's inode. Every lock's content ends in a unique token, so the
+ * content must match too (when it was read at all).
  * Returns whether the stale lock was removed.
  */
-export async function takeOverStaleLock(path: string, judgedIno: number): Promise<boolean> {
+export async function takeOverStaleLock(path: string, judgedIno: number, judgedContent = ""): Promise<boolean> {
   const aside = `${path}.stale-${randomUUID()}`;
   if (!(await rename(path, aside).then(() => true, () => false))) return false;
   const moved = await lstat(aside).catch(() => undefined);
-  if (moved !== undefined && moved.ino !== judgedIno) {
+  const movedContent = judgedContent === "" ? "" : await readFile(aside, "utf8").catch(() => "");
+  if (moved !== undefined && (moved.ino !== judgedIno || movedContent !== judgedContent)) {
     // Someone's live lock: put it back. If yet another lock appeared in the
     // meantime (EEXIST), that one holds; this one's holder will find its
     // token gone at unlock and remove nothing.
@@ -257,7 +262,7 @@ async function fileLock(dir: string): Promise<() => Promise<void>> {
     // Read after the lstat: if the file was replaced in between, the inode check below catches it.
     const stale = Date.now() - info.mtimeMs > LOCK_STALE_MS || (held !== "" && lockHolderGone(held));
     if (stale) {
-      await takeOverStaleLock(path, info.ino);
+      await takeOverStaleLock(path, info.ino, held);
       continue;
     }
     await new Promise((r) => setTimeout(r, Math.min(50 * 2 ** Math.min(attempt, 5), 1000)));
