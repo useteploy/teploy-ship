@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, closeSync, fstatSync, mkdirSync, openSync, readFileSync, statSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { join } from "node:path";
 
 import { stateDir } from "./run-store.js";
@@ -53,51 +53,87 @@ export function resolveSessionSecret(env: NodeJS.ProcessEnv = process.env, dir: 
     return { value: configured, source: "env" };
   }
   const path = join(dir, SESSION_SECRET_FILE);
-  const existing = readKeyFile(path);
-  if (existing !== null) return { value: existing, source: "file", path };
-
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const value = randomBytes(GENERATED_BYTES).toString("hex");
-  let fd: number;
-  try {
-    // O_EXCL: two processes booting on one volume must agree on ONE key. The
-    // loser reads what the winner wrote.
-    fd = openSync(path, "wx", 0o600);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    const raced = readKeyFile(path);
-    if (raced === null) throw new Error(`${path} exists but holds no usable session key; delete it to regenerate`);
-    return { value: raced, source: "file", path };
+  // Two passes at most: the second exists only for an EMPTY file left by a
+  // crash in an older version (which opened the key file and then wrote it),
+  // unlinked once and regenerated. Anything else unusable is an operator's.
+  for (let pass = 0; pass < 2; pass++) {
+    const existing = readKeyFile(path);
+    if (existing.kind === "key") return { value: existing.value, source: "file", path };
+    if (existing.kind === "empty") {
+      if (pass > 0) break;
+      unlinkIfStillEmpty(path, existing.ino);
+    }
+    const value = randomBytes(GENERATED_BYTES).toString("hex");
+    if (publishKey(dir, path, `${value}\n`)) return { value, source: "generated", path };
+    // Another process published first: read what it wrote (the next pass).
   }
-  try {
-    writeSync(fd, `${value}\n`);
-    // The umask cannot widen this, but a filesystem that ignored the open mode
-    // must not leave the key readable either.
-    if ((fstatSync(fd).mode & 0o077) !== 0) chmodSync(path, 0o600);
-  } finally {
-    closeSync(fd);
-  }
-  return { value, source: "generated", path };
+  throw new Error(`${path} exists but holds no usable session key; delete it to regenerate`);
 }
 
-function readKeyFile(path: string): string | null {
-  let raw: string;
+/**
+ * Write the key where no reader can see it half-written: a temp file in the
+ * same directory, created 0600 with O_EXCL, written and fsynced, then
+ * hard-linked to its name. link(2) is atomic and refuses an existing name, so
+ * two processes booting on one volume agree on ONE key and a reader sees the
+ * whole key or no file. True when this process's key is the one in place.
+ */
+function publishKey(dir: string, path: string, content: string): boolean {
+  const temp = join(dir, `.${SESSION_SECRET_FILE}.${process.pid}.${randomBytes(6).toString("hex")}`);
+  const fd = openSync(temp, "wx", 0o600);
   try {
+    try {
+      writeSync(fd, content);
+      // The umask cannot widen this, but a filesystem that ignored the open
+      // mode must not leave the key readable either.
+      if ((fstatSync(fd).mode & 0o077) !== 0) chmodSync(temp, 0o600);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    try {
+      linkSync(temp, path);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+      throw error;
+    }
+  } finally {
+    rmSync(temp, { force: true });
+  }
+}
+
+/** Remove an empty (or whitespace-only) key file — only if it is still the same, still empty file. */
+function unlinkIfStillEmpty(path: string, ino: number): void {
+  try {
+    const now = statSync(path);
+    if (now.ino === ino && now.size < SESSION_SECRET_MIN_LENGTH && readFileSync(path, "utf8").trim() === "") unlinkSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
+type KeyFile = { kind: "missing" } | { kind: "empty"; ino: number } | { kind: "key"; value: string };
+
+function readKeyFile(path: string): KeyFile {
+  let raw: string;
+  let ino: number;
+  try {
+    ino = statSync(path).ino;
     raw = readFileSync(path, "utf8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { kind: "missing" };
     throw error;
   }
   // A key file anyone else on the box can read is narrowed, not trusted as is
   // and not silently replaced (that would log everyone out on every boot).
   if ((statSync(path).mode & 0o077) !== 0) chmodSync(path, 0o600);
   const value = raw.trim();
+  if (value === "") return { kind: "empty", ino };
   if (value.length < SESSION_SECRET_MIN_LENGTH) {
-    // A truncated write (a crash between open and write) is the only way to get here.
-    if (value === "") return null;
     throw new Error(`${path} holds a session key shorter than ${SESSION_SECRET_MIN_LENGTH} characters; delete it to regenerate`);
   }
-  return value;
+  return { kind: "key", value };
 }
 
 /** The shortest SHIP_WEB_TOKEN the web process will serve with. */
