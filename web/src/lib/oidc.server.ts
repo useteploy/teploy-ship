@@ -5,8 +5,7 @@ import * as client from "openid-client";
 import { normalizeRole } from "teploy-ship/runtime";
 import type { Role } from "teploy-ship/runtime";
 
-import { webToken } from "./store.server.js";
-import { sessionSetCookie } from "./session.server.js";
+import { sessionSecretValue, sessionSetCookie } from "./session.server.js";
 import { resolveRole, resolveUsername, parseScopes } from "./oidc-map.js";
 
 /**
@@ -173,8 +172,9 @@ interface Flow {
 }
 
 function flowSecret(): Buffer {
-  const base = process.env.SHIP_SESSION_SECRET ?? webToken();
-  return createHash("sha256").update(`ship-oidc-flow:${base}`).digest();
+  // The session signing key (never the master token: audit 2026-12, S-3),
+  // domain-separated from the session cookie's own derivation.
+  return createHash("sha256").update(`ship-oidc-flow:${sessionSecretValue()}`).digest();
 }
 
 function signFlow(flow: Flow): string {
@@ -324,7 +324,7 @@ export async function handleCallback(request: Request): Promise<Response> {
   const role = resolveRole(claims, cfg);
   const secure = isSecure(request);
   const headers = new Headers({ location: "/" });
-  headers.append("set-cookie", sessionSetCookie({ user: principal, display: username, role }, secure, "sso"));
+  headers.append("set-cookie", await sessionSetCookie({ user: principal, display: username, role }, secure, "sso"));
   headers.append("set-cookie", flowClearCookie(secure));
   return new Response(null, { status: 302, headers });
 }

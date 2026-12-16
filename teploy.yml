@@ -6,10 +6,21 @@
 # Nucleus runs as a teploy accessory (network alias `<app>-nucleus`, i.e.
 # ship-nucleus) so any machine can list/approve runs against it.
 #
-# No domain: `ingress: host` publishes the web process directly at
-# <server-ip>:7460 — the shape for a private/tailnet box. Gate the port
-# with your firewall (e.g. `ufw allow from 100.64.0.0/10 to any port 7460`
-# for Tailscale-only access).
+# No domain: `ingress: host` publishes the web process directly on :7460 —
+# the shape for a private/tailnet box. With no `bind:` teploy publishes on
+# EVERY interface, and Docker's DNAT bypasses ufw (a `ufw allow from
+# 100.64.0.0/10` rule does not gate it): the 2026-12 audit (S-1) found this
+# dashboard answering on the LAN in plain HTTP. So `bind:` below publishes on
+# the server's tailnet address only — the same address as `server:`, so every
+# existing client (forge webhooks, Dash, scripts) keeps working. The other
+# shape is 127.0.0.1 behind `tailscale serve` — docs/DEPLOY.md, "Dashboard
+# exposure".
+#
+# REBOOT ORDER: Docker will not start a container whose bind address does not
+# exist yet, so the box needs the drop-in in
+# deploy/host/docker-wait-for-tailscale.conf (dockerd waits for tailscaled's
+# address). Install it before deploying this file; the header of that file
+# says how. scripts/teploy-config.test.mjs fails if `bind:` goes missing.
 #
 # Required secrets — set ONCE via `teploy secret set` from this directory
 # (never put values in this file):
@@ -37,8 +48,9 @@
 # credential AND the origins Ship may clone, so there is nothing else to set:
 #   SHIP_GIT_TOKENS={"https://github.com":"ghp_…"}
 # The single-token SHIP_GIT_TOKEN still works, but because it has no host
-# attached it also needs SHIP_REPO_ALLOWLIST to say where it may be sent —
-# otherwise a repository URL arriving from a webhook, a Slack message, or an
+# attached it also needs SHIP_REPO_ALLOWLIST to say where it may be sent (and
+# SHIP_GIT_TOKEN_ORIGIN=https://one.forge to bind the token to that one forge;
+# it does not add to the allowlist) — otherwise a repository URL arriving from a webhook, a Slack message, or an
 # issue body is refused rather than being handed the token. Adding a repo on
 # the dashboard's Projects page allows it too (the allowlist is the union);
 # the env value is the floor.
@@ -54,6 +66,7 @@ app: ship
 server: 100.108.123.49
 user: root
 ingress: host
+bind: 100.108.123.49
 port: 7460
 platform: linux/amd64
 

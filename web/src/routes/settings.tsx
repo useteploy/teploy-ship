@@ -18,6 +18,7 @@ import type { AkirooResolution, ResolvedValue, Role, UserView, ShipRuntime } fro
 import { shipRuntime, defaultModel } from "../lib/store.server.js";
 import { SETTINGS_VIEWS, settingsView, groupVisible, settingLabel, groupLabel } from "../views/settings-views.js";
 import type { Principal } from "../lib/session.server.js";
+import { revokeUserSessions } from "../lib/session.server.js";
 import { requireRouteRole } from "../lib/route-access.server.js";
 import { createToken, listTokens, revokeToken } from "../lib/tokens.server.js";
 import type { TokenListing } from "../lib/tokens.server.js";
@@ -357,7 +358,7 @@ export async function loader({ request }: { request: Request }): Promise<Setting
         title: "Git & access",
         rows: [
           { ...secret("SHIP_GIT_TOKENS"), hint: "per-origin deploy tokens, JSON — the preferred form" },
-          { ...secret("SHIP_GIT_TOKEN"), hint: "single deploy token; needs SHIP_REPO_ALLOWLIST to say where it may be sent" },
+          { ...secret("SHIP_GIT_TOKEN"), hint: "single deploy token; needs SHIP_REPO_ALLOWLIST to say where it may be sent, or SHIP_GIT_TOKEN_ORIGIN to bind it to one forge" },
           { ...secret("SHIP_GITHUB_TOKEN"), hint: "GitHub API token for pull requests and review replies" },
           value("SHIP_REPO_ALLOWLIST", "not set"),
           { ...secret("SHIP_WEB_TOKEN"), hint: "admin master credential + API bearer; rotate: teploy secret set SHIP_WEB_TOKEN <new> && redeploy" },
@@ -439,11 +440,16 @@ export async function action({ request }: { request: Request }): Promise<Setting
     }
     if (intent === "password") {
       await runtime.users.setPassword(username, String(form.get("password") ?? ""));
-      return { ok: `Password reset for ${username}.` };
+      // A reset is what an admin does when a password may be known to someone
+      // else: every session signed in with the old one ends now.
+      const ended = await revokeUserSessions(username, {}, { sessions: runtime.webSessions });
+      return { ok: `Password reset for ${username}${ended > 0 ? `; signed out ${ended} session${ended === 1 ? "" : "s"}` : ""}.` };
     }
     if (intent === "delete") {
       await guardLastAdmin(runtime, username, null);
       await runtime.users.remove(username);
+      // A later account with the same name must not inherit these sessions.
+      await revokeUserSessions(username, {}, { sessions: runtime.webSessions });
       // No undo for a deletion (the password hash is gone), so the recovery is
       // to restore SOME admin: the operator still has the master credential.
       const after = await runtime.users.list();

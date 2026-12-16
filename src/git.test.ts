@@ -1,3 +1,4 @@
+import { mkdtempSync } from "node:fs";
 import assert from "node:assert/strict";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -44,6 +45,9 @@ import {
 } from "./git.js";
 import { LOOK_IMAGE_DATA_CLASS, RECORDING_DATA_CLASS } from "./artifacts.js";
 import { credentialFor } from "./repo-policy.js";
+
+// SHIP-02 tier 2: the worker-side staging repositories go somewhere disposable.
+process.env.SHIP_GIT_STAGING_DIR ??= mkdtempSync(join(tmpdir(), "ship-git-staging-"));
 
 test("assertGitSafe rejects shell-active refs (command-injection defense)", () => {
   // These are all valid git branch names but would execute under sh -c.
@@ -896,15 +900,20 @@ test("S01: authenticated clone and fetch scrub the remote in the same shell invo
     },
   } as unknown as AgentExecutor;
   const ref = { kind: "forgejo" as const, base: "http://h", owner: "o", repo: "r", cloneUrl: "http://h/o/r.git" };
-  // The argv mode is the one that puts a credential in .git/config to scrub.
+  // The argv mode is the one that puts a credential in .git/config to scrub,
+  // and only the in-container path (SHIP_GIT_OUTSIDE_SANDBOX=off) has one.
   const was = process.env.SHIP_GIT_CREDENTIAL;
+  const outside = process.env.SHIP_GIT_OUTSIDE_SANDBOX;
   process.env.SHIP_GIT_CREDENTIAL = "argv";
+  process.env.SHIP_GIT_OUTSIDE_SANDBOX = "off";
   try {
     await setupRepo(executor, { ref, token: "TOK", runId: "run-x" });
     await reuseRepo(executor, { ref, token: "TOK", runId: "run-y" });
   } finally {
     if (was === undefined) delete process.env.SHIP_GIT_CREDENTIAL;
     else process.env.SHIP_GIT_CREDENTIAL = was;
+    if (outside === undefined) delete process.env.SHIP_GIT_OUTSIDE_SANDBOX;
+    else process.env.SHIP_GIT_OUTSIDE_SANDBOX = outside;
   }
 
   const withToken = seen.filter(c => c.includes("TOK@"));

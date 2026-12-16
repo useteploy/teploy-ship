@@ -79,6 +79,7 @@ import type { ExecutorProvider } from "./durable.js";
 import { formatReport, runEval } from "./eval.js";
 import type { EvalTask } from "./eval.js";
 import { stateDir } from "./run-store.js";
+import { resolveSessionSecret, webTokenStrength } from "./session-secret.js";
 import { buildFeed } from "./inbox.js";
 import { enqueueRun, fileRuntime, nucleusRuntime } from "./runtime.js";
 import { cliActor, formatActor, actorFromMeta } from "./actor.js";
@@ -1548,7 +1549,7 @@ async function evidenceCommand(rest: string[]): Promise<void> {
 const PROJECT_USAGE =
   "usage: teploy-ship project set <repo> [--url <clone-url>] [--image <img>] [--network none|allowlist|open] [--memory-mb N] [--cpus N]\n" +
   "           [--egress-allow <host,.suffix,host:port>]  extra allowlist entries for this repo's runs\n" +
-  "           [--sandbox-user default|root]  default = non-root sandbox user with sudo; root only for suites that need it\n" +
+  "           [--sandbox-user default|root]  default = non-root sandbox user (no sudo); root only for suites that need it\n" +
   "           [--policy inherit|ignore|propose|auto] [--budget <usd>] [--test-command <cmd>] [--test-timeout-ms N]\n" +
   "           [--observe-service <svc>] [--label <text>]\n" +
   "           [--teploy-apps <app,app>]  Teploy app names Dash incidents attribute on; \"\" clears\n" +
@@ -2465,6 +2466,20 @@ async function webCommand(rest: string[]): Promise<void> {
   const token = (args.flags.token as string) ?? process.env.SHIP_WEB_TOKEN;
   if (token === undefined || token === "") {
     fail("web needs an access token: --token <t> or SHIP_WEB_TOKEN (the browser login uses it)");
+  }
+  // The master token is an admin password valid for any username, so a short
+  // one is guessable through the login form (audit 2026-12, S-3).
+  const strength = webTokenStrength(token);
+  if (!strength.ok) fail(strength.reason);
+  if (strength.warning !== undefined) process.stderr.write(`${yellow("warning")} ${strength.warning}\n`);
+  // Resolve (and on first boot, generate) the session signing key before
+  // serving, so a bad SHIP_SESSION_SECRET or an unwritable state directory
+  // stops the process here, with its reason, rather than on the first login.
+  try {
+    const secret = resolveSessionSecret(process.env);
+    if (secret.source === "generated") process.stderr.write(dim(`generated a dashboard session signing key at ${secret.path} (SHIP_SESSION_SECRET is unset)\n`));
+  } catch (error) {
+    fail(error instanceof Error ? error.message : String(error));
   }
   const webDir = join(dirname(fileURLToPath(import.meta.url)), "..", "web");
   const dropped = WORKER_ONLY_SECRETS.filter((name) => process.env[name] !== undefined && process.env[name] !== "");

@@ -1,4 +1,5 @@
 import type { AgentExecutor } from "@neutron-build/agents";
+import { BoundedReadError, readWorkspaceBytes } from "./bounded-read.js";
 import { inputPathsToRead, detectStack, readinessInputsDigest } from "./stack-detect.js";
 import type { ReadinessDigest, ReadinessInputs, StackDetection } from "./stack-detect.js";
 import { recipeFromDetection } from "./stack-recipe.js";
@@ -65,12 +66,15 @@ export async function readRepoInputs(executor: AgentExecutor): Promise<RepoRead>
   for (const [paths, out, cap, isLock] of [[want.manifests, manifests, MAX_MANIFEST_BYTES, false], [want.lockfiles, lockfiles, MAX_LOCKFILE_BYTES, true]] as const) {
     for (const p of paths) {
       try {
-        const bytes = await executor.getFile(p);
-        if (bytes.byteLength > cap) {
-          notes.push(`${p} is ${bytes.byteLength} bytes (over ${cap}); ${isLock ? "recorded by size only" : "not parsed"}`);
-          if (isLock) out[p] = `oversize:${bytes.byteLength}`;
-        } else out[p] = decode.decode(bytes);
+        // Bounded (review 2026-12): never more than the cap is read, however large the file.
+        out[p] = decode.decode(await readWorkspaceBytes(executor, p, cap));
       } catch (e) {
+        if (e instanceof BoundedReadError && e.reason === "too-large") {
+          const size = e.size !== undefined ? `${e.size} bytes` : "too large";
+          notes.push(`${p} is ${size} (over ${cap}); ${isLock ? "recorded by size only" : "not parsed"}`);
+          if (isLock) out[p] = `oversize:${e.size ?? cap + 1}`;
+          continue;
+        }
         notes.push(`${p} could not be read: ${e instanceof Error ? e.message : String(e)}`);
       }
     }

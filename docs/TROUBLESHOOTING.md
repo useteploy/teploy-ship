@@ -147,8 +147,10 @@ reading UPGRADING.md §3's table yourself. The worker does NOT hold those runs
 
 These are the ports a deployment actually needs (full reasoning in DEPLOY.md):
 
-- `7460` — the dashboard, published directly with no TLS. Firewall it to your
-  VPN/tailnet: `ufw allow from 100.64.0.0/10 to any port 7460`.
+- `7460` — the dashboard, published directly with no TLS. An `ufw` rule does
+  **not** gate a Docker-published port: set `bind:` to the box's tailnet
+  address (or `127.0.0.1` behind `tailscale serve`) — DEPLOY.md, "Dashboard
+  exposure".
 - `7439` — the sandbox daemon, from the teploy app network only:
   `ufw allow from 172.18.0.0/16 to any port 7439 proto tcp`.
 - The sandbox egress proxy, from the sandbox network only. Current daemons

@@ -167,8 +167,8 @@ from the public npm registry.
 # nothing to build first — the image compiles from this checkout
 
 # secrets (once; injected into web + worker on every deploy)
-teploy secret set SHIP_WEB_TOKEN=<dashboard login/bearer>
-teploy secret set SHIP_SESSION_SECRET=<signs dashboard sessions>
+teploy secret set SHIP_WEB_TOKEN=<dashboard login/bearer, 32+ random characters>
+teploy secret set SHIP_SESSION_SECRET=<optional, 32+ characters; signs dashboard sessions>
 teploy secret set SHIP_WEBHOOK_SECRET=<webhook HMAC>
 teploy secret set SHIP_GIT_TOKEN=<forgejo/gitea deploy token>
 teploy secret set SHIP_GITHUB_TOKEN=<github token>        # only for github.com repos
@@ -185,8 +185,10 @@ teploy secret set SHIP_BOOTSTRAP_ADMIN_PASSWORD=<at least 8 characters>
 teploy deploy
 ```
 
-The dashboard is at `<server>:7460` (`ingress: host` — firewall it to
-your VPN/tailnet, e.g. `ufw allow from 100.64.0.0/10 to any port 7460`).
+The dashboard is at `<server>:7460` (`ingress: host`). It is plain HTTP and
+a Docker-published port is **not** gated by an ordinary `ufw` rule: set
+`bind:` so it is published on the tailnet address or on loopback behind
+`tailscale serve` — see [Dashboard exposure](#dashboard-exposure-tailnet-only).
 Log in with `SHIP_WEB_TOKEN` — or set the two bootstrap secrets below and
 let the first boot create a named admin — then add named accounts so people
 stop sharing it.
@@ -204,9 +206,32 @@ Teploy roles.
 | `viewer` | read-only |
 
 Create accounts in Settings → Users (Account has self-service password
-change). Passwords are scrypt-hashed; sessions are stateless signed
-cookies and a local user's role is re-read from the store on every
-request, so a demotion takes effect immediately.
+change). Passwords are scrypt-hashed, and a local user's role is re-read from
+the store on every request, so a demotion takes effect immediately.
+
+**Sessions are revocable** (since the 2026-12 audit). The `ship_session`
+cookie is signed and names a server-side session row (`ship_web_sessions`, or
+`web-sessions.json` in file mode, holding only a SHA-256 of the id), which is
+checked on every request:
+
+- **Sign out** ends that session on the server, not just in the browser.
+- **Changing your password** ends every other session of the account; an
+  admin **password reset** or **removing an account** ends all of them.
+- **Account → "Sign out everywhere else"** ends every other session of the
+  identity you are signed in as (for the master token: every session opened
+  with it). **Rotating `SHIP_WEB_TOKEN`** ends every session opened with it.
+- A session idles out after **3 days** without a visit and ends **7 days**
+  after sign-in however active it is (an SSO session also re-authenticates at
+  the IdP every 12 hours).
+
+**The signing key.** `SHIP_SESSION_SECRET` (at least 32 characters) if set;
+otherwise Ship generates a random key on first boot and keeps it in the state
+directory as `session-secret`, mode 0600 (`/data/session-secret` in the
+image). It is never derived from `SHIP_WEB_TOKEN`. Deleting the file (or
+changing the variable) signs everyone out. Run every web process of one
+deployment on the same state volume, or set `SHIP_SESSION_SECRET` on all of
+them. `SHIP_WEB_TOKEN` itself must be at least 16 characters (32+ random
+recommended): `teploy-ship web` refuses to start with a shorter one.
 
 ### Scoped API tokens
 
@@ -313,6 +338,60 @@ Role resolution order: a recognized `teploy_role` claim wins; otherwise
 groups are matched (admin > editor > viewer); otherwise the default role.
 SSO users are not stored locally — their role comes fresh from the IdP on
 every login, so manage them in your IdP.
+
+### Dashboard exposure (tailnet only)
+
+The dashboard is plain HTTP on :7460 and carries the master token, passwords
+and session cookies. With `ingress: host` and no `bind:`, teploy publishes it
+on **every** interface, and a Docker-published port is DNAT'd before an
+ordinary `ufw`/nftables INPUT rule sees it — a `ufw allow from 100.64.0.0/10`
+rule does **not** keep the LAN out (2026-12 audit, S-1). Pick one:
+
+1. **Tailscale HTTPS (recommended).** Publish on loopback and let Tailscale
+   terminate TLS for the tailnet:
+
+   ```yaml
+   # teploy.yml
+   ingress: host
+   port: 7460
+   bind: 127.0.0.1
+   ```
+
+   ```sh
+   # on the box, once (persists across reboots)
+   tailscale serve --bg --https=443 http://127.0.0.1:7460
+   teploy secret set SHIP_PUBLIC_URL=https://<box>.<tailnet>.ts.net
+   ```
+
+   `SHIP_PUBLIC_URL` being `https://` is what makes session cookies `Secure`.
+   Tailscale's HTTPS needs MagicDNS and HTTPS certificates enabled for the
+   tailnet. Anything that reached the old `http://<ip>:7460` (forge webhooks,
+   Dash's product switcher, scripts) must move to the new URL — or to the
+   docker-network alias `http://ship-web:7460` when it runs on the same box.
+
+2. **Tailnet address, plain HTTP.** `bind: <the box's 100.x.y.z>` publishes on
+   the tailnet only; the address works for every existing client. Caveat:
+   Docker refuses to start a container whose bind address does not exist yet,
+   so after a reboot where `tailscaled` comes up after `dockerd` the dashboard
+   stays down. Install the drop-in this repository ships, which orders
+   dockerd after `tailscaled` **and** waits (up to 90 s) for the tailnet
+   address to exist — `After=tailscaled.service` alone is not enough, because
+   tailscaled reports itself started before the address is assigned:
+
+   ```sh
+   install -D -m 0644 deploy/host/docker-wait-for-tailscale.conf \
+     /etc/systemd/system/docker.service.d/10-wait-for-tailscale.conf
+   systemctl daemon-reload
+   ```
+
+   The alternative is to allow non-local binds
+   (`sysctl -w net.ipv4.ip_nonlocal_bind=1`, persisted in `/etc/sysctl.d/`),
+   which lets Docker bind the address before it exists — box-wide, so prefer
+   the drop-in. Ship's own `teploy.yml` uses this shape.
+
+`install.sh` does (2) when `--host` is a Tailscale address and (1)'s
+`bind: 127.0.0.1` otherwise; `--bind` overrides. Verify from a LAN machine
+that `curl -m 5 http://<lan-ip>:7460/login` fails.
 
 ### Self-hosted identity providers
 
@@ -1032,17 +1111,24 @@ adapter drives both contracts and picks by the binary's reported version);
 rebuild when you want v2's session-resume steering, which the 1.x line cannot
 do.
 
-**Runs are not root.** Every image defines `ship` (uid 1000, home
-`/home/ship`, passwordless sudo) and owns its toolchain caches (`GOPATH`,
+**Runs are not root, and cannot become root.** Every image defines `ship`
+(uid 1000, home `/home/ship`) and owns its toolchain caches (`GOPATH`,
 `CARGO_HOME`/`RUSTUP_HOME`, corepack's pnpm; the pnpm store and `GOCACHE`
 live in the home). teploy-sandbox runs each container as that user unless
 the project opts into root — `teploy-ship project set <repo> --sandbox-user
 root` (`default` clears it), or `sandbox_user: "root"` on Akiroo's project
 row — the way GitHub Actions runners and devcontainers work: permission
-tests that root silently passes (chmod 000, then expect EACCES) behave, and
-root stays one `sudo` away. The images carry no `USER` line; the daemon picks
-per run, and an image without the account (an older build, a project's own
-image) still runs as root.
+tests that root silently passes (chmod 000, then expect EACCES) behave.
+**Since the 2026-12 audit there is no sudo** (it used to be passwordless,
+which let agent code replace `git` or `sh` for Ship's own credentialed
+steps): a repository whose suite needs root opts in with `--sandbox-user
+root`, and packages a suite needs belong in the image. PATH lists the
+root-owned system directories before the user-owned `GOPATH/bin` and
+`CARGO_HOME/bin`, and each image build fails if anything ahead of `/usr/bin`
+is writable by `ship`. The images carry no `USER` line; the daemon picks per
+run, and an image without the account (an older build, a project's own
+image) still runs as root. Rebuild the images (`images/build.sh`) to pick
+this up.
 
 **Go is pinned to 1.25, not 1.24.** Three repos need 1.25, and on a 1.24
 sandbox every Go pull request arrived marked `tests: failed` on 2026-08-26 — a
@@ -1250,8 +1336,10 @@ new deployment actually has to set.
 
 | Variable | Default | What it does |
 |---|---|---|
-| `SHIP_GIT_TOKENS` | unset | JSON of origin → token: `{"https://github.com":"ghp_…","https://git.example.com":"…"}`. **This is the recommended way to configure credentials**, and it doubles as the allowlist — naming an origin here says Ship may talk to it, so there is no second variable to remember. |
+| `SHIP_GIT_TOKENS` | unset | JSON of origin → token: `{"https://github.com":"ghp_…","https://git.example.com":"…"}`. **This is the recommended way to configure credentials**, and it doubles as the allowlist — naming an origin here says Ship may talk to it, so there is no second variable to remember — unless `SHIP_REPO_ALLOWLIST` already names that origin more narrowly (`https://github.com/your-org`), which then stands. |
 | `SHIP_REPO_ALLOWLIST` | derived from `SHIP_GIT_TOKENS` | Only needed when you use the origin-less `SHIP_GIT_TOKEN`, which has no host attached and would otherwise go wherever a URL says. Comma-separated, and can be narrower than an origin: `https://github.com/your-org`. |
+| `SHIP_GIT_TOKEN_ORIGIN` | unset | Binds `SHIP_GIT_TOKEN` to ONE origin (`https://git.example.com`). Without it, the single token is sent to every allowlisted origin — a run on a second forge is handed the first forge's token (audit 2026-12, S-5). Set, the token is sent to no other origin (an allowlisted repository elsewhere is cloned with no credential; the worker logs a startup warning while an unbound token would reach more than one origin). It only binds the token: it does not add to the allowlist, so external work still needs `SHIP_REPO_ALLOWLIST` (or a `SHIP_GIT_TOKENS` entry). A value that is not an origin binds the token to nothing: it is sent nowhere until fixed. |
+| `SHIP_GIT_OUTSIDE_SANDBOX` | on | Credentialed clone/fetch/push run on the worker in a Ship-owned staging repository (`SHIP_GIT_STAGING_DIR`, default `/data/git-staging`); objects reach the workspace as git bundles, capped by `SHIP_GIT_BUNDLE_MAX_BYTES` (256 MiB). The forge token never enters the agent's container. The worker image needs `git` (it has it) and network reach to the forge; `/data` must be writable by the worker. `off` is an escape hatch back to the in-container path. |
 | `SHIP_HARNESS_CRED` | unset | `on` enables sealed per-project harness credentials and the enqueue-time destination gate for external harnesses (see *Sealed harness credentials* under Harnesses). Set on both web and worker. |
 | `SHIP_CREDENTIAL_SCAN` | **on** | The forwarded-credential scan before every push and snapshot. `warn` records and proceeds, `off` skips; anything else is `on`. See *The forwarded-credential scan* under Harnesses. |
 | `SHIP_ALLOW_UNSANDBOXED_INTAKE` | unset | Lets externally-sourced tasks run without a sandbox. Only for a disposable box. |
@@ -1281,7 +1369,7 @@ new deployment actually has to set.
 | `SHIP_PR_WATCH_MAX_AGE_DAYS` | `14` | Discovery adopts only runs whose PR OPENING is this new, in days (1-90; above 90 clamps to 90, below 1 or invalid falls back to 14, same convention as the other knobs). The opening is dated by the recorded `repo-pr` step's own append time when the event carries one, else the run meta's `updatedAt`. The FIRST sweep after enable initialises the discovery cursor at now minus this window instead of walking all history, and logs one line with how many historical PRs it skipped as too old — older PRs are never adopted, but proposals already in the Inbox are never auto-dismissed either. |
 | `SHIP_LIVE_VIEW` | on (unset) | Live view on the run page (D5 — S12, S10): while a run is active, a read-only terminal tail of the native loop's bash actions and a running diff of the workspace against the run's base, polled every 2 s from `GET /api/runs/<id>/live`. On unless explicitly turned off (`0`/`false`/`no`/`off`). Set it on **both** web (shows the panel, serves the endpoint) and worker (records output, serves diffs); off on either side, that half is inert — the worker does no extra store read, exec or write and bash actions run through the plain exec exactly as before. Terminal: the bash action's exec streams through the sandbox daemon (same `ExecResult` as the plain exec), and a redacted tail of at most 8,000 characters is written to a `SHIP_LIVE_OUTPUT_<run>` config row at most once a second (plus a trailing flush), so output reaches the page in about 3 s plus store latency; written from inside the executing step only, never recorded, so replays and the step fingerprint are unchanged. External harness output and evidence legs (tests, preview) are not streamed. Diff: computed only while somebody has the page open (a `SHIP_LIVE_WATCH_<run>` heartbeat the endpoint refreshes every 5 s, abandoned after 15 s), at most once per 3 s per run and 5 runs per worker tick, as ONE read-only git command in the sandbox (no optional locks, hooks, fsmonitor, external diff or textconv) that records its own sandbox-clock instant, HEAD, the resolved base (a PR run's checked-out head, otherwise the merge-base with `origin/<base>`) and a sha256 of the exact bytes; untracked files are shown as new files, ignored files (`.env`, dependency trees) are never read; bounded to 9,000 bytes and redacted. Skipped while a takeover holds the workspace. Access is the run page's (any signed-in role); the endpoint has no write surface. Rows are removed when the run settles. |
 | `SHIP_PREVIEW` | unset | Ask every newly-enqueued run to deploy its branch to a preview environment and link the URL on the pull request. Per-run, and only the request — whether a preview can happen is `SHIP_PREVIEW_DIR` below. |
-| `SHIP_PREVIEW_DIR` | unset | **The switch.** A clone **of the repository being fixed**, on the WORKER host, containing the app's `teploy.yml`. Ship fetches the run's branch into a detached `git worktree` beside it and builds THERE — building in the directory itself would deploy whatever commit it happens to sit on and label it as the fix. Your checkout is never moved and the worktree is always removed. Deploy credentials stay on the worker — they are never placed in the agent's sandbox, which executes model-authored commands. Without this a run that asked for a preview records the step as disabled. |
+| `SHIP_PREVIEW_DIR` | unset | **The switch.** A clone **of the repository being fixed**, on the WORKER host, containing the app's `teploy.yml`. Ship fetches the run's branch into a detached `git worktree` beside it and builds THERE — building in the directory itself would deploy whatever commit it happens to sit on and label it as the fix. Your checkout is never moved and the worktree is always removed. **The deploy target is this checkout's `teploy.yml`** (and `teploy.<SHIP_PREVIEW_DESTINATION>.yml`): every `teploy.*` config file on the branch is replaced with yours before `teploy build`, so the branch cannot choose the server, user, app name, volumes or ports (a change the branch makes to `teploy.yml` is not previewed). A checkout without its own `teploy.yml` refuses the preview. Deploy credentials stay on the worker — they are never placed in the agent's sandbox, which executes model-authored commands. Without this a run that asked for a preview records the step as disabled. |
 | `SHIP_PREVIEW_BIN` | `teploy` | Path to the CLI. Needs a CLI with `teploy build`, released in **v0.1.27**; older binaries can only produce an image by deploying to production, which is exactly what a preview must not do. **The container image ships it**: the Dockerfile's `teploy-cli` stage downloads release v0.1.55 and verifies it against a sha256 pinned in the Dockerfile (`ARG TEPLOY_VERSION`, `TEPLOY_SHA256_AMD64`/`_ARM64`); the stage refuses to finish unless the binary reports that version and advertises `preview-exposure`. (From 2026-09-24 it was built from a pinned source commit, because no release carried tailnet previews yet.) Set this only to point at a different binary. |
 | `SHIP_PREVIEW_TTL` | `24h` | Passed to `teploy preview deploy --ttl`. The CLI prunes expired previews on the next preview deploy for that app. |
 | `SHIP_PREVIEW_DESTINATION` | unset | Destination overlay (`-d staging`), applied to every command so a preview cannot land on the wrong server. |
@@ -1340,7 +1428,7 @@ which executes model-authored commands.
 | `SHIP_PUBLISH_HARD_MAX_FILES` | unset | The blast-radius cap: above this many files the push is **refused outright** — the refusal is a recorded step and the work stays in the run's log. Unset by default; set it lower than the draft limit above when the worker runs unattended against real repositories. |
 | `SHIP_SELFWATCH_INTERVAL_S` | `60` | The worker's self-observability pass: queue depth, worker heartbeat ages, and stuck-run detection (no recorded event for 30 min while a run is neither finished nor parked). Emitted to Observe's log ingest when an Observe endpoint + ingest key are set (`service_name: teploy-ship`, overridable via `OTEL_SERVICE_NAME`); anomalies are logged locally either way. `0` disables. Detection reports and never kills — a stuck-looking run may be a long thinking call. |
 | `SHIP_WEBHOOK_MAX_BYTES` | `1048576` | Cap on a webhook body, applied **before** the signature is computed. |
-| `SHIP_SESSION_SECRET` | derived from `SHIP_WEB_TOKEN` | Signs dashboard sessions. Setting it lets account sessions survive a token rotation; sessions established *with the master token* still die on rotation, so rotating remains revocation. |
+| `SHIP_SESSION_SECRET` | a random key generated on first boot, kept as `session-secret` (0600) in the state directory | Signs dashboard sessions. Never derived from `SHIP_WEB_TOKEN`. At least 32 characters when set; unset it and every web process reads the key file instead (all web processes of one deployment must share the state volume). Changing it, or deleting the file, signs everyone out. Sessions established *with the master token* die on a token rotation whatever this is set to, so rotating remains revocation. |
 | `SHIP_TRUST_PROXY` | unset | Believe `X-Forwarded-Proto`/`-Host`/`-For`. Only set it when something in front actually overwrites those headers. |
 
 **Which model to point it at.** Any Anthropic- or OpenAI-compatible endpoint

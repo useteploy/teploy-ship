@@ -21,9 +21,9 @@ import type { RepoSkillsMode, SkillPin } from "./skills.js";
 
 /**
  * Who a run's sandbox processes run as (teploy-sandbox's create `user`).
- * `default` is the image's non-root sandbox account (uid 1000, passwordless
- * sudo — what GitHub Actions runners and devcontainers do); `root` is the
- * per-project opt-in for a suite that genuinely needs root (chown in tests).
+ * `default` is the image's non-root sandbox account (uid 1000, with no way
+ * to root — no sudo since the 2026-12 audit); `root` is the per-project
+ * opt-in for a suite that genuinely needs root (chown in tests).
  * Only `root` is ever stored: `default` is the absence of the field.
  */
 export type SandboxUser = "default" | "root";

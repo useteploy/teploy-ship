@@ -76,6 +76,8 @@ import type { UserStore } from "./users.js";
 import { FileApiTokenStore, NucleusApiTokenStore } from "./api-tokens.js";
 import type { ApiTokenStore } from "./api-tokens.js";
 import { FileReadAuditStore, NucleusReadAuditStore } from "./read-audit.js";
+import { FileWebSessionStore, NucleusWebSessionStore } from "./web-sessions.js";
+import type { WebSessionStore } from "./web-sessions.js";
 import type { ReadAuditEntry, ReadAuditStore, ReadView } from "./read-audit.js";
 import { FileDeliveryLog, NucleusDeliveryLog } from "./deliveries.js";
 import type { DeliveryLog } from "./deliveries.js";
@@ -316,6 +318,18 @@ export {
   readAuditRetentionDays,
   sweepReadAuditRetention,
 } from "./read-audit.js";
+export type { NewWebSession, WebSession, WebSessionKind, WebSessionStore } from "./web-sessions.js";
+export {
+  FileWebSessionStore,
+  MemoryWebSessionStore,
+  NucleusWebSessionStore,
+  WEB_SESSION_COLUMNS,
+  hashSessionId,
+  looksLikeSessionId,
+  webSessionLive,
+} from "./web-sessions.js";
+export type { SessionSecret } from "./session-secret.js";
+export { SESSION_SECRET_FILE, SESSION_SECRET_MIN_LENGTH, WEB_TOKEN_MIN_LENGTH, resolveSessionSecret, webTokenStrength } from "./session-secret.js";
 export { BOOTSTRAP_ADMIN_CLAIM_KEY, bootstrapAdmin } from "./bootstrap-admin.js";
 export type { BootstrapAdminResult, BootstrapAdminOutcome, BootstrapRuntime } from "./bootstrap-admin.js";
 export type { Actor, ActorKind } from "./actor.js";
@@ -540,6 +554,13 @@ export interface ShipRuntime {
    * reason — an audited read that cannot be recorded is refused.
    */
   readAudit: ReadAuditStore;
+  /**
+   * Server-side record of dashboard browser sessions (audit 2026-12, S-2):
+   * the signed cookie names a session id, and this store says whether that id
+   * is still live. Required like `apiTokens`: a runtime without it cannot
+   * verify a session, and the web layer answers unauthenticated.
+   */
+  webSessions: WebSessionStore;
   /** Seen webhook deliveries — replay protection for the public hook routes. */
   deliveries: DeliveryLog;
   /**
@@ -606,6 +627,7 @@ export function fileRuntime(): ShipRuntime {
     users: new FileUserStore(),
     apiTokens: new FileApiTokenStore(),
     readAudit: new FileReadAuditStore(),
+    webSessions: new FileWebSessionStore(),
     deliveries: new FileDeliveryLog(),
     outbox: new FileOutbox(),
     deliveryRecords: new FileDeliveryStore(),
@@ -738,6 +760,7 @@ export async function nucleusRuntime(
     users: new NucleusUserStore(db),
     apiTokens: new NucleusApiTokenStore(db),
     readAudit: new NucleusReadAuditStore(db),
+    webSessions: new NucleusWebSessionStore(db),
     deliveries: new NucleusDeliveryLog(db),
     outbox: new NucleusOutbox(db),
     deliveryRecords: new NucleusDeliveryStore(db),

@@ -13,7 +13,10 @@ process.env.SHIP_FORK = "on";
 
 const { action } = await import("../routes/runs/[id].js");
 const { shipRuntime } = await import("./store.server.js");
-const { signSession, SESSION_COOKIE } = await import("./session.server.js");
+const { issueSession, SESSION_COOKIE } = await import("./session.server.js");
+/** One live session per principal shape, minted once: a session is a server-side record now, and its cookie names it. */
+const ADMIN_COOKIE = `${SESSION_COOKIE}=${await issueSession({ user: "admin", role: "admin" }, "sso")}`;
+const VIEWER_COOKIE = `${SESSION_COOKIE}=${await issueSession({ user: "viewer", role: "viewer" }, "sso")}`;
 
 /**
  * DF1 (SHIP_FORK): the run page's fork action, through the real route handler
@@ -46,7 +49,7 @@ async function seedSource(runId: string, status: string): Promise<void> {
 function post(runId: string, fields: Record<string, string>, role: "admin" | "viewer" = "admin"): Request {
   return new Request(`http://ship.test/runs/${runId}`, {
     method: "POST",
-    headers: { cookie: `${SESSION_COOKIE}=${signSession({ user: role, role }, "sso")}` },
+    headers: { cookie: role === "admin" ? ADMIN_COOKIE : VIEWER_COOKIE },
     body: new URLSearchParams(fields),
   });
 }

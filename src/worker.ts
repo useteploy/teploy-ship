@@ -22,6 +22,7 @@ import { harnessCredentialResolver } from "./harness-credentials.js";
 import { acpAdapters } from "./harness-acp.js";
 import { isAskEvent, pendingQuestion } from "./ask.js";
 import { hostRunner, previewTargetFromEnv, sweepStalePreviewCheckouts } from "./deploy.js";
+import { gitOutsideSandbox, sweepGitStaging } from "./git-outside.js";
 import type { CommandRunner } from "./deploy.js";
 import { parseSupersededMark, previewSupersededKey } from "./preview-supersede.js";
 import { telemetryTargetFromEnv } from "./observe.js";
@@ -89,7 +90,7 @@ import type { BudgetGate } from "./budget-gate.js";
 import { NucleusAdmission } from "./admission.js";
 import type { AdmissionControl } from "./admission.js";
 import type { RepoPolicyConfig } from "./repo-policy.js";
-import { effectiveAllowlist, parseOriginTokens, policyFromEnv } from "./repo-policy.js";
+import { credentialWarnings, effectiveAllowlist, parseCredentialOrigin, parseOriginTokens, policyFromEnv } from "./repo-policy.js";
 import {
   colocationOverrideNotice,
   colocationOverridden,
@@ -2208,6 +2209,7 @@ export function startWorker(options: WorkerOptions): {
   // Deliberately fire-and-forget with its own error handling: a probe that
   // cannot run must not stop a worker from starting, but it also must not be
   // silently read as "safe" (detectForgeColocation reports it as unknown).
+  for (const warning of credentialWarnings(options.repoPolicy ?? policyFromEnv())) log(`[worker] WARNING: ${warning}`);
   void checkForgeColocation({ executor: options.executor, repoPolicy: options.repoPolicy, log }).catch((error) => {
     log(`[worker] forge co-location check: ${error instanceof Error ? error.message : String(error)}`);
   });
@@ -2320,6 +2322,18 @@ export function startWorker(options: WorkerOptions): {
         if (sweep.removed.length > 0) log(`[worker] preview sweep: ${sweep.removed.length} removed, ${sweep.kept.length} kept`);
       })
       .catch((error) => log(`[worker] preview sweep: ${error instanceof Error ? error.message : String(error)}`));
+  }
+
+  // SHIP-02 tier 2: the worker-side git staging repositories (git-outside.ts)
+  // are a cache; one unused for a week is removed and re-created on next use.
+  if (gitOutsideSandbox()) {
+    void sweepGitStaging()
+      .then((removed) => {
+        if (removed.length > 0) log(`[worker] git staging sweep: removed ${removed.length} unused staging repositories`);
+      })
+      .catch((error) => log(`[worker] git staging sweep: ${error instanceof Error ? error.message : String(error)}`));
+  } else {
+    log("[worker] WARNING: SHIP_GIT_OUTSIDE_SANDBOX=off — credentialed git runs inside the agent's container, where the token is readable from /proc (SHIP-02)");
   }
 
   // Approved delivery execution (Package B, S14): one operator-approved
@@ -2593,5 +2607,9 @@ export function forgeOrigins(policy?: RepoPolicyConfig): string[] {
   // record's clone URL, which is exactly the set a run can be pointed at.
   for (const entry of effectiveAllowlist(policy ?? {})) add(entry.origin);
   for (const origin of Object.keys(parseOriginTokens(policy?.originTokens))) add(origin);
+  // The bound origin of SHIP_GIT_TOKEN is not an allowlist entry (it only says
+  // where that token may go), but a credential does go there.
+  const bound = parseCredentialOrigin(policy?.gitTokenOrigin);
+  if (bound !== undefined && bound !== null) add(bound);
   return [...out];
 }

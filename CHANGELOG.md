@@ -4,6 +4,52 @@ All notable changes to Teploy Ship are recorded here.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-16
+
+December 2026 security audit release.
+
+### Upgrade notes
+- `SHIP_WEB_TOKEN` must be at least 16 characters, and the state directory
+  (`/data` in the image) must be writable by the node user, or
+  `SHIP_SESSION_SECRET` (32+ characters) must be set. The state directory now
+  also holds the git staging repositories (`SHIP_GIT_STAGING_DIR` to move them).
+- A host that binds the dashboard to its Tailscale address needs dockerd to
+  start after tailscaled: install `deploy/host/docker-wait-for-tailscale.conf`
+  as a dockerd drop-in before deploying a `teploy.yml` with `bind:`.
+- `SHIP_GIT_TOKEN_ORIGIN` / `SHIP_GIT_TOKENS` only scope where a token may be
+  sent; they no longer add a whole origin to the repo allowlist. List the
+  repositories in `SHIP_REPO_ALLOWLIST`.
+- Preview checkouts (`SHIP_PREVIEW_DIR`) need the operator's own `teploy.yml`
+  (plus the destination overlay when `SHIP_PREVIEW_DESTINATION` is set): a
+  branch's `teploy.*` files are removed before a preview deploys.
+- Git over HTTP follows no redirects; point remotes at their final URL.
+- New settings: `SHIP_GIT_OUTSIDE_SANDBOX` (default on),
+  `SHIP_GIT_BUNDLE_MAX_BYTES` (default 256 MiB), `SHIP_GIT_STAGING_DIR`.
+
+### Security (since the entries below)
+- **The forge token never enters the agent's container (SHIP-02 tier 2).**
+  Credentialed clone, fetch and push run on the worker against a staging
+  repository; objects cross into the workspace as a size-capped git bundle,
+  and the agent's commits leave as a bundle that must name exactly the run's
+  branch before the worker pushes it. `SHIP_GIT_OUTSIDE_SANDBOX=off` restores
+  the old path and logs a warning.
+- **Every worker read of a workspace file is bounded** (edit tool, code index,
+  stack proposal, screenshots, recordings, the critic's file reads, the push
+  bundle): a per-caller byte cap on the bytes actually read, and symlinks,
+  FIFOs and devices refused, so an agent cannot exhaust the worker's memory.
+- **Previews deploy with the operator's teploy config,** never the branch's.
+- **Webhooks** refuse payloads whose own timestamps are older than the replay
+  ledger, and a failed delivery gives its claim back.
+- **Sessions:** an open `/events` stream closes when its session is revoked;
+  the session key is written atomically; `ship_web_sessions.session_hash` is
+  unique (PostgreSQL); login buckets are bounded in size and number, with
+  usernames hashed in the key.
+- **Staging repositories** are created under a cross-process lock, and cached
+  refs expire and are garbage-collected daily.
+- Ship's own `teploy.yml` publishes the dashboard on the tailnet address.
+
+### Earlier in this release
+
 ### Added
 - **Read-audit retention: 90 days, then pruned.** The read audit
   (`ship_read_audit`; `read-audit.jsonl` on the file store) deletes a row
@@ -19,6 +65,53 @@ All notable changes to Teploy Ship are recorded here.
   Closes the retention item in `AUDIT_OPEN.md`; see `docs/API_TOKENS.md`.
   Recorded with it, by owner decision (2026-12-02): token scoping to one
   forge is deferred until Ship runs one repository name on two forges.
+
+### Security
+From the December 2026 security audit; `AUDIT_OPEN.md` (2026-12-15) has each
+item, its test, and what is still open.
+- **Dashboard sessions are revocable.** The `ship_session` cookie now names a
+  server-side session (`ship_web_sessions`; `web-sessions.json` on the file
+  store, holding only a SHA-256 of the id) that every request checks. Sign
+  out ends the session on the server; changing a password ends every other
+  session of the account; an admin reset or a removed account ends all of
+  them; Account → "Sign out everywhere else" ends the identity's other
+  sessions. A session idles out after 3 days and ends 7 days after sign-in
+  however active, instead of sliding for ever in 30-day steps. Sessions
+  minted before this are refused once: everyone signs in again after the
+  upgrade.
+- **The session signing key is never derived from `SHIP_WEB_TOKEN`.** With
+  `SHIP_SESSION_SECRET` unset, `teploy-ship web` generates a random key on
+  first boot and keeps it as `session-secret` (0600) in the state directory.
+  A set `SHIP_SESSION_SECRET` must be at least 32 characters, and the web
+  process refuses a `SHIP_WEB_TOKEN` under 16.
+- **`POST /login` is origin-checked** like every other mutation, a
+  process-wide bucket of failed sign-ins (delay only, never a lockout) bounds
+  guesses at the master token, and a successful sign-in no longer resets the
+  bucket every unidentified client shares.
+- **GitHub, Forgejo and Observe webhooks are deduplicated on their signed
+  bytes** as well as the unsigned delivery id, so a captured delivery under
+  a fresh id is not processed twice.
+- **`SHIP_GIT_TOKEN_ORIGIN`** binds the single `SHIP_GIT_TOKEN` to one forge.
+  Unset, behaviour is unchanged.
+- **No sudo in the sandbox images**, and the root-owned system directories
+  come first on `PATH`; an image build fails if the run user could write
+  anything ahead of `/usr/bin`, if sudo is present, or if `git` is not
+  `/usr/bin/git`. A suite that needs root opts in with `--sandbox-user root`.
+- **Preview commands run with an allowlisted environment.** `teploy preview
+  deploy/destroy/rollback` and the stale-checkout sweep no longer inherit the
+  worker's forge tokens, model keys or database URL. The executor secret
+  filter also catches `SHIP_GIT_TOKENS`, `PGPASSWORD`, webhook URLs and any
+  URL that carries userinfo.
+
+### Changed
+- **The dashboard is not published on every interface by default.**
+  `install.sh` binds 7460 to the Tailscale address when `--host` is one and to
+  loopback otherwise (`--bind` overrides); `teploy.example.yml` ships
+  `bind: 127.0.0.1`. DEPLOY.md, "Dashboard exposure", documents
+  `tailscale serve` for HTTPS and the reboot caveat of a Tailscale bind.
+- hono 4.13.13 → 4.13.27 (`>=4.13.16 <5`: hono 5 is published), and the
+  `css-what` and `semver` advisories in the web build; both the pnpm lock and
+  the npm lock the image installs move.
 
 ## [0.6.0] - 2026-11-30
 

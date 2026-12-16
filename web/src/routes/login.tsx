@@ -1,6 +1,6 @@
-import { authenticate, requestIsSecure, sessionSetCookie, currentUser } from "../lib/session.server.js";
+import { authenticate, requestIsSecure, sameOrigin, sessionSetCookie, currentUser } from "../lib/session.server.js";
 import { oidcEnabled, oidcLabel, trustProxy } from "../lib/oidc.server.js";
-import { checkRateLimit, clearRateLimit, clientKey, delay, loginLimits, withVerifySlot } from "../lib/ratelimit.server.js";
+import { checkRateLimit, clearRateLimit, clientKey, delay, loginFailureLimits, loginLimits, LOGIN_FAILURES_KEY, pendingDelay, userKey, withVerifySlot } from "../lib/ratelimit.server.js";
 import { safeNextPath } from "../lib/connect.server.js";
 
 export const config = { mode: "app" };
@@ -29,6 +29,15 @@ export async function loader({ request }: { request: Request }): Promise<Respons
 }
 
 export async function action({ request }: { request: Request }): Promise<Response | { error: string }> {
+  // /login is exempt from the layout's gate (it has to be), which also exempted
+  // it from the gate's cross-origin check: a third-party page could post a
+  // sign-in here and land the visitor in a session the attacker chose (login
+  // CSRF). The same rule every other mutation gets (audit 2026-12, S-7). A
+  // caller sending neither Origin nor Fetch Metadata is not a browser and
+  // passes, exactly as it does elsewhere.
+  if (!sameOrigin(request)) {
+    return new Response("Cross-origin request blocked.", { status: 403, headers: { "content-type": "text/plain; charset=utf-8" } });
+  }
   const form = await request.formData();
   const username = String(form.get("username") ?? "");
   const password = String(form.get("password") ?? "");
@@ -36,11 +45,14 @@ export async function action({ request }: { request: Request }): Promise<Respons
   // input on the way back in, exactly as the query parameter was on the way out.
   const next = safeNextPath(String(form.get("next") ?? ""));
 
-  // Three layers, none of which hands an attacker an outage button:
+  // Four layers, none of which hands an attacker an outage button:
   //   - the client address may be locked out, but only when a declared proxy
   //     makes it trustworthy (then the one locked out IS the attacker);
   //   - the username is only ever slowed, because locking it would let anyone
   //     who knows a name lock out its owner;
+  //   - the process's FAILURES slow everyone a little once there are enough of
+  //     them, because the master token signs in under any username at all and
+  //     so never piles up in one username's bucket (audit 2026-12, S-7);
   //   - the concurrency slot bounds the CPU an unauthenticated caller can make
   //     this process spend on scrypt, which runs on the same threadpool as the
   //     store I/O the rest of the dashboard needs.
@@ -49,8 +61,9 @@ export async function action({ request }: { request: Request }): Promise<Respons
   if (!byClient.allowed) {
     return { error: `Too many attempts. Try again in ${byClient.retryAfterSeconds ?? 300} seconds.` };
   }
-  const byUser = checkRateLimit(`user:${username.toLowerCase()}`, Date.now(), loginLimits, false);
-  const wait = Math.max(byClient.delayMs ?? 0, byUser.delayMs ?? 0);
+  const byUser = checkRateLimit(userKey(username), Date.now(), loginLimits, false);
+  const byFailures = pendingDelay(LOGIN_FAILURES_KEY, Date.now(), loginFailureLimits);
+  const wait = Math.max(byClient.delayMs ?? 0, byUser.delayMs ?? 0, byFailures);
   if (wait > 0) await delay(wait);
   const verified = await withVerifySlot(() => authenticate(username, password));
   if (verified.shed) {
@@ -58,15 +71,19 @@ export async function action({ request }: { request: Request }): Promise<Respons
   }
   const principal = verified.value;
   if (principal === null) {
+    checkRateLimit(LOGIN_FAILURES_KEY, Date.now(), loginFailureLimits, false);
     return { error: "Wrong username or password." };
   }
-  // A legitimate user who mistyped twice is not an attacker.
-  clearRateLimit(client.key);
-  clearRateLimit(`user:${username.toLowerCase()}`);
+  // A legitimate user who mistyped twice is not an attacker. Only a bucket
+  // that is theirs clears: the client address when it is trustworthy enough to
+  // be an identity, and the username just proven. The shared unidentified
+  // bucket is nobody's to reset.
+  if (client.lockable) clearRateLimit(client.key);
+  clearRateLimit(userKey(username));
   // The same trusted-proxy ladder OIDC uses. Reading X-Forwarded-Proto
   // unconditionally let a caller choose the scheme and strip Secure from a
   // privileged cookie on an HTTPS deployment.
-  const cookie = sessionSetCookie(principal, requestIsSecure(request));
+  const cookie = await sessionSetCookie(principal, requestIsSecure(request));
   return new Response(null, { status: 302, headers: { location: next, "set-cookie": cookie } });
 }
 

@@ -4,6 +4,8 @@ import { embedMany } from "@neutron-build/ai";
 import type { EmbeddingAdapter } from "@neutron-build/ai";
 import type { AgentExecutor } from "@neutron-build/agents";
 
+import { readWorkspaceBytes } from "./bounded-read.js";
+
 import type { NucleusPgwire } from "./nucleus-pgwire.js";
 
 /**
@@ -753,9 +755,11 @@ export class NucleusCodeIndex implements CodeSearch {
 
       let data: Uint8Array;
       try {
-        data = await executor.getFile(path);
+        // Bounded: a file over MAX_FILE_BYTES is skipped below anyway, and a
+        // whole-file read let one huge (or /dev/zero) file exhaust the worker.
+        data = await readWorkspaceBytes(executor, path, MAX_FILE_BYTES);
       } catch {
-        continue; // unreadable (submodule stub, broken symlink) — skip
+        continue; // unreadable, too large, or not a regular file (submodule stub, symlink) — skip
       }
       if (data.byteLength === 0 || data.byteLength > MAX_FILE_BYTES || isBinary(data)) continue;
       const hash = preHash ?? sha256(data);

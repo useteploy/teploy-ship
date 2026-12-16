@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -65,4 +65,17 @@ test("the Nucleus log releases with a compare-and-delete on its own value", asyn
   assert.equal(await log.claim("dash", "d1"), true);
   await log.release("dash", "d1");
   assert.equal(await log.claim("dash", "d1"), true);
+});
+
+test("review: the file ledger remembers a claim for the whole TTL, not just today and yesterday", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ship-deliveries-ttl-"));
+  try {
+    // A claim written five days ago, inside the seven-day TTL the receivers' freshness check assumes.
+    const day = new Date(Date.now() - 5 * 86_400_000).toISOString().slice(0, 10);
+    await writeFile(join(dir, `${day}.log`), "github-body:sha256:old\n");
+    const log = new FileDeliveryLog(dir);
+    assert.equal(await log.claim("github-body", "sha256:old"), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

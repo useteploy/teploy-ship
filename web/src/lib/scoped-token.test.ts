@@ -27,7 +27,7 @@ const {
   scopedTokenPrincipal,
   scopedTokenUser,
   SCOPED_TOKEN_USER_PREFIX,
-  signSession,
+  issueSession,
   SESSION_COOKIE,
 } = await import("./session.server.js");
 const { ROUTE_ACCESS, gatePath, routePatternFor, scopedTokenMayReach, scopedTokenPathAllowed, requireRouteRole } = await import("./route-access.server.js");
@@ -178,7 +178,8 @@ test("a scoped token never becomes a session: it cannot sign in, and no cookie c
   // The cookie path builds a principal from the signed claims alone and has
   // no grant to add: a cookie, whatever it claims, is never a scoped token.
   const forged = new Request("http://ship.internal/api/runs/x1/live", {
-    headers: { cookie: `${SESSION_COOKIE}=${signSession({ user: "token:abc", role: "viewer" }, "sso")}` },
+    // Minted here: the test is that a cookie never carries a grant, and a session that names no server-side row is refused before that question is even reached.
+    headers: { cookie: `${SESSION_COOKIE}=${await issueSession({ user: "token:abc", role: "viewer" }, "sso")}` },
   });
   assert.equal((await currentUser(forged))?.token, undefined);
 });
@@ -196,7 +197,7 @@ test("precedence: a valid bearer wins over a cookie; a refused bearer falls back
   const revokedText = await mintOnRuntime("precedence-revoked", ["runs:status"]);
   const runtime = await shipRuntime();
   await runtime.apiTokens.revoke((await runtime.apiTokens.list()).find((t) => t.name === "precedence-revoked")!.id, new Date());
-  const cookie = `${SESSION_COOKIE}=${signSession({ user: "vic", role: "editor" }, "sso")}`;
+  const cookie = `${SESSION_COOKIE}=${await issueSession({ user: "vic", role: "editor" }, "sso")}`;
   const carrying = (text: string): Request => new Request("http://ship.internal/api/runs/x1/live", { headers: { authorization: `Bearer ${text}`, cookie } });
 
   const both = (await currentUser(carrying(live)))!;

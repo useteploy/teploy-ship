@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { checkRateLimit, clearRateLimit, clientKey, resetRateLimits, withVerifySlot } from "./ratelimit.server.js";
+import { MAX_BUCKETS, SWEEP_AT, bucketCount, checkRateLimit, clearRateLimit, clientKey, loginLimits, pendingDelay, resetRateLimits, storedHits, userKey, withVerifySlot } from "./ratelimit.server.js";
 
 const cfg = { limit: 3, windowMs: 60_000, lockoutMs: 120_000, maxConcurrent: 2 };
 
@@ -108,4 +108,47 @@ test("forwarded client addresses are only believed behind a declared proxy", () 
   // An undeclared proxy means the header is attacker-chosen, so it can neither
   // identify anyone nor be allowed to lock anyone out.
   assert.deepEqual(clientKey(request, false), { key: "ip:unidentified", lockable: false });
+});
+
+test("review: a flood on a key that never locks stores a bounded number of hits, and still pays the full delay", () => {
+  resetRateLimits();
+  const key = "ip:unidentified";
+  let last = checkRateLimit(key, 0, cfg, false);
+  for (let i = 1; i < 50_000; i++) last = checkRateLimit(key, i % 1000, cfg, false);
+  assert.ok(storedHits(key) <= cfg.limit + 5, `stored ${storedHits(key)} hits for one key`);
+  assert.equal(last.delayMs, 5000, "the count past the limit is kept up to where the delay saturates");
+  assert.equal(pendingDelay(key, 1000, cfg), 5000);
+  // The window still expires them.
+  assert.equal(pendingDelay(key, 1000 + cfg.windowMs, cfg), 0);
+  // A key just over the limit is counted exactly.
+  resetRateLimits();
+  for (let i = 0; i < cfg.limit + 2; i++) last = checkRateLimit("user:x", 0, cfg, false);
+  assert.equal(last.delayMs, 1000, "two past the limit: 250 * 2^2");
+});
+
+test("review: one new username per guess cannot grow the bucket map without bound", () => {
+  resetRateLimits();
+  const t0 = 1_000_000;
+  // A flood inside one window: every bucket is live, so only the ceiling holds.
+  for (let i = 0; i < MAX_BUCKETS * 2; i++) checkRateLimit(userKey(`guess-${i}`), t0 + i, loginLimits, false);
+  assert.ok(bucketCount() <= MAX_BUCKETS, `${bucketCount()} buckets`);
+  // The most recent survive the ceiling, so an attack in progress still pays its delay.
+  const last = userKey(`guess-${MAX_BUCKETS * 2 - 1}`);
+  assert.equal(storedHits(last), 1);
+  // A lock is never evicted by the ceiling.
+  for (let i = 0; i <= loginLimits.limit; i++) checkRateLimit("ip:203.0.113.9", t0 + MAX_BUCKETS * 2 + i, loginLimits, true);
+  for (let i = 0; i < MAX_BUCKETS * 2; i++) checkRateLimit(userKey(`more-${i}`), t0 + MAX_BUCKETS * 3 + i, loginLimits, false);
+  assert.equal(checkRateLimit("ip:203.0.113.9", t0 + MAX_BUCKETS * 5, loginLimits, true).allowed, false);
+  // Once the window has passed, buckets whose newest hit left it are dropped, not just empty ones.
+  const later = t0 + MAX_BUCKETS * 5 + loginLimits.windowMs + loginLimits.lockoutMs + 1;
+  checkRateLimit(userKey("after"), later, loginLimits, false);
+  assert.ok(bucketCount() < SWEEP_AT, `${bucketCount()} buckets after the window`);
+  resetRateLimits();
+});
+
+test("review: the username key is fixed-length whatever was typed, and case-insensitive", () => {
+  const huge = userKey("x".repeat(1_000_000));
+  assert.equal(huge, userKey("X".repeat(1_000_000)));
+  assert.ok(huge.length <= 40, huge);
+  assert.notEqual(userKey("alice"), userKey("bob"));
 });

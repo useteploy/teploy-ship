@@ -10,7 +10,7 @@ process.env.SHIP_STORE = "file";
 process.env.SHIP_WEB_TOKEN = "artifact-tests";
 const { shipRuntime } = await import("./store.server.js");
 const { loader } = await import("../routes/api/artifacts/[id].js");
-const { signSession, SESSION_COOKIE } = await import("./session.server.js");
+const { issueSession, SESSION_COOKIE } = await import("./session.server.js");
 const { mayViewArtifact, mayViewRun } = await import("./run-access.server.js");
 type As = boolean | "viewer" | "editor";
 async function response(
@@ -23,7 +23,7 @@ async function response(
     headers: {
       ...(auth === true ? { authorization: "Bearer artifact-tests" } : {}),
       ...(typeof auth === "string"
-        ? { cookie: `${SESSION_COOKIE}=${signSession({ user: `sso#${auth}`, role: auth }, "sso")}` }
+        ? { cookie: `${SESSION_COOKIE}=${await issueSession({ user: `sso#${auth}`, role: auth }, "sso")}` }
         : {}),
       ...(range ? { range } : {}),
     },

@@ -21,19 +21,85 @@
  *                    from anywhere logs the whole instance out, which is a
  *                    self-inflicted outage. Delay plus the concurrency ceiling
  *                    carry it instead.
+ *   the process    — one bucket of FAILURES, delay only (audit 2026-12, S-7).
+ *                    The master token signs in under ANY username, so a guess
+ *                    at it never accumulates in one per-username bucket: a new
+ *                    name per attempt kept every bucket under its limit. Only
+ *                    failures are counted, so an instance nobody is attacking
+ *                    is never slowed, whatever its sign-in volume.
+ *
+ * Two rules about resetting (same audit): a SUCCESS clears a bucket only when
+ * the key identifies the caller — a trustworthy client address, or the
+ * username just proven. The shared unidentified-client bucket is nobody's to
+ * clear: anyone holding one valid account could otherwise reset the count an
+ * attacker was running up.
  *
  * In-process rather than in Nucleus on purpose: this has to keep working when
  * the database is the thing under strain.
  */
 
+import { createHash } from "node:crypto";
+
 interface Bucket {
-  /** Attempt timestamps within the window. */
+  /**
+   * Attempt timestamps within the window, oldest first, and never more than
+   * `limit + DELAY_STEPS` of them (review of the 2026-12 audit fixes): a
+   * flood on a key that never locks — the shared unidentified-client bucket,
+   * a username, the process-wide failures — used to keep one number per
+   * attempt for the whole window, so the bucket grew with the flood and every
+   * attempt paid a filter over all of it. The most recent ones are the last to
+   * expire, so keeping only those still gives the exact count past the limit
+   * up to the point where the delay stops growing — past it, more precision
+   * would change nothing.
+   */
   hits: number[];
   /** Set while a lockout is in force. */
   lockedUntil?: number;
 }
 
 const buckets = new Map<string, Bucket>();
+
+/**
+ * The map's ceiling (review of the 2026-12 audit fixes). Each attempt can
+ * name a new key — one username per guess — so a sweep of only EMPTY buckets
+ * (the old rule) freed nothing during a flood. Past SWEEP_AT, buckets whose
+ * newest hit has left the window and that hold no lock are dropped; past
+ * MAX_BUCKETS, the least recently touched unlocked buckets go too.
+ */
+export const SWEEP_AT = 10_000;
+export const MAX_BUCKETS = 20_000;
+
+/** Insert as most recently touched: Map keeps insertion order, so the oldest entries are the least recently used. */
+function touch(key: string, bucket: Bucket): void {
+  buckets.delete(key);
+  buckets.set(key, bucket);
+}
+
+let lastSweep = 0;
+
+function sweep(now: number, windowMs: number): void {
+  if (buckets.size <= SWEEP_AT) return;
+  // The full pass at most ten times a window; the ceiling below is cheap (it stops at the first eviction it needs).
+  if (now - lastSweep >= windowMs / 10) {
+    lastSweep = now;
+    for (const [k, b] of buckets) {
+      const locked = (b.lockedUntil ?? 0) > now;
+      const newest = b.hits[b.hits.length - 1];
+      if (!locked && (newest === undefined || now - newest >= windowMs)) buckets.delete(k);
+    }
+  }
+  if (buckets.size <= MAX_BUCKETS) return;
+  for (const [k, b] of buckets) {
+    if (buckets.size <= MAX_BUCKETS) break;
+    if ((b.lockedUntil ?? 0) > now) continue;
+    buckets.delete(k);
+  }
+}
+
+/** The username bucket's key: hashed, so its length is fixed whatever was typed. */
+export function userKey(username: string): string {
+  return `user:${createHash("sha256").update(username.toLowerCase()).digest("hex").slice(0, 32)}`;
+}
 
 export interface RateLimitConfig {
   /** Attempts allowed per window, per key. */
@@ -51,6 +117,14 @@ export const loginLimits: RateLimitConfig = {
   lockoutMs: 5 * 60_000,
   maxConcurrent: 4,
 };
+
+/**
+ * Failures, process-wide. Twenty before the delay starts: a team mistyping
+ * after a password change is not an attack, a thousand guesses at the master
+ * token are.
+ */
+export const loginFailureLimits: RateLimitConfig = { ...loginLimits, limit: 20 };
+export const LOGIN_FAILURES_KEY = "login:failures";
 
 export interface RateLimitResult {
   allowed: boolean;
@@ -80,28 +154,45 @@ export function checkRateLimit(
   }
   bucket.hits = bucket.hits.filter((t) => now - t < config.windowMs);
   bucket.hits.push(now);
+  const cap = config.limit + DELAY_STEPS;
+  if (bucket.hits.length > cap) bucket.hits.splice(0, bucket.hits.length - cap);
   if (bucket.hits.length > config.limit) {
     if (lockable) {
       bucket.lockedUntil = now + config.lockoutMs;
       bucket.hits = [];
-      buckets.set(key, bucket);
+      touch(key, bucket);
       return { allowed: false, retryAfterSeconds: Math.ceil(config.lockoutMs / 1000) };
     }
     // Over the limit but not lockable: slow it down instead. Capped, so a
     // flood cannot pin requests open and exhaust connections either.
-    buckets.set(key, bucket);
-    const over = bucket.hits.length - config.limit;
-    return { allowed: true, delayMs: Math.min(250 * 2 ** Math.min(over, 5), 5000) };
+    touch(key, bucket);
+    sweep(now, config.windowMs);
+    return { allowed: true, delayMs: delayFor(bucket.hits.length - config.limit) };
   }
   delete bucket.lockedUntil;
-  buckets.set(key, bucket);
-  // Opportunistic sweep so the map cannot grow without bound from one-off keys.
-  if (buckets.size > 10_000) {
-    for (const [k, b] of buckets) {
-      if (b.hits.length === 0 && (b.lockedUntil ?? 0) < now) buckets.delete(k);
-    }
-  }
+  touch(key, bucket);
+  sweep(now, config.windowMs);
   return { allowed: true };
+}
+
+/** Excess attempts past which the delay no longer grows (250 ms doubling, capped at 5 s). */
+export const DELAY_STEPS = 5;
+
+/** Over the limit but not lockable: the delay the `over`-th excess attempt pays. Capped, so a flood cannot pin requests open either. */
+function delayFor(over: number): number {
+  return Math.min(250 * 2 ** Math.min(over, DELAY_STEPS), 5000);
+}
+
+/**
+ * The delay the NEXT attempt on `key` would pay, without recording an attempt.
+ *
+ * For a bucket only FAILURES are recorded in (loginFailureLimits): the attempt
+ * about to run must feel the delay those failures earned, but must not count
+ * as one of them before it has failed.
+ */
+export function pendingDelay(key: string, now = Date.now(), config: RateLimitConfig = loginLimits): number {
+  const hits = (buckets.get(key)?.hits ?? []).filter((t) => now - t < config.windowMs).length;
+  return hits > config.limit ? delayFor(hits - config.limit) : 0;
 }
 
 /** A successful login clears the key, so a legitimate user is never punished for typos. */
@@ -109,9 +200,20 @@ export function clearRateLimit(key: string): void {
   buckets.delete(key);
 }
 
+/** Test seam: how many attempt timestamps `key` holds. */
+export function storedHits(key: string): number {
+  return buckets.get(key)?.hits.length ?? 0;
+}
+
+/** Test seam: how many buckets are held. */
+export function bucketCount(): number {
+  return buckets.size;
+}
+
 /** Test seam. */
 export function resetRateLimits(): void {
   buckets.clear();
+  lastSweep = 0;
 }
 
 let inFlight = 0;

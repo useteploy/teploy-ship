@@ -1,5 +1,230 @@
 # Open audit items
 
+## 2026-12-15 — December security audit: what closed in code, and the plan for SHIP-02 tier 2
+
+An external read-only audit of Ship (2026-12-15) found the auth gaps below
+and re-raised the three High items this file already tracked (SHIP-02 tier 2,
+passwordless sudo in the sandboxes, preview builds inheriting the worker
+environment). What follows is what that change closes, with the test that
+pins each one, and the plan for the one item too large to land safely in the
+same change. Identifiers (S-1 … S-12) are the audit's.
+
+**Fixed in code.**
+
+- **S-2 — sessions can be revoked.** The `ship_session` cookie is signed and
+  names a server-side row (`ship_web_sessions` on Nucleus/PostgreSQL,
+  `web-sessions.json` on the file store; only the SHA-256 of the id is
+  stored) that every request checks (`src/web-sessions.ts`,
+  `web/src/lib/session.server.ts`). Sign out revokes that session; a password
+  change ends every other session of the account; an admin reset or a removed
+  account ends all of them; Account → "Sign out everywhere else" ends the
+  identity's other sessions; rotating `SHIP_WEB_TOKEN` ends every session
+  opened with it. A session idles out after 3 days and ends 7 days after
+  sign-in however active (it used to slide for ever in 30-day steps). An
+  unavailable store fails closed. `web/src/lib/session-revocation.test.ts`
+  failed on the old code for every revocation path.
+  **Upgrade note:** a cookie minted before this change names no row and is
+  refused, so everyone signs in once after the deploy.
+- **S-3 — the signing key is no longer derived from the master token.**
+  With `SHIP_SESSION_SECRET` unset, `teploy-ship web` generates a random
+  32-byte key on first boot and keeps it as `session-secret` (0600) in the
+  state directory; the variable still overrides and must be at least 32
+  characters (`src/session-secret.ts`). `teploy-ship web` refuses a
+  `SHIP_WEB_TOKEN` under 16 characters (the token is an admin password valid
+  for any username). The OIDC flow cookie uses the same key, domain-separated.
+- **S-4 — hono 4.13.13 → 4.13.27**, and the other advisories in the web tree:
+  `css-what` (3) and `semver` (1), both build-time. The override is
+  `>=4.13.16 <5` because hono 5 is published and an open lower bound would
+  take it. `web/pnpm-lock.yaml` and the npm lock the image installs
+  (`deploy/package-lock.web.json`) both move; `pnpm audit` reports nothing.
+- **S-1 — the dashboard's default bind.** `install.sh` publishes 7460 on the
+  Tailscale address when `--host` is one and on loopback otherwise (`--bind`
+  overrides); `teploy.example.yml` ships `bind: 127.0.0.1`; DEPLOY.md,
+  QUICKSTART and TROUBLESHOOTING no longer recommend a `ufw` rule, which does
+  not gate a Docker-published port.
+- **S-5 — `SHIP_GIT_TOKEN_ORIGIN`** binds the single `SHIP_GIT_TOKEN` to one
+  origin; bound, an allowlisted repository on any other origin gets no
+  credential (review fix: no longer an exception), and the binding never adds
+  to the allowlist (review fix: it used to widen `…/myorg` to the whole
+  origin). Unbound, behaviour is unchanged, with a startup warning when one
+  token reaches several origins. A malformed value binds
+  the token to nothing (fail closed). `src/repo-policy.test.ts`.
+- **S-6 — webhook replay.** GitHub, Forgejo and Observe receivers claim the
+  signed bytes as well as the unsigned delivery id, as the Linear receiver
+  already did. `web/src/lib/webhook-signature.test.ts`.
+- **S-7 — login.** `POST /login` gets the cross-origin check every other
+  mutation already had; a process-wide bucket of *failures* (delay only,
+  never a lockout) bounds guesses at the master token, which never pile up in
+  one username's bucket; a success clears only the caller's own buckets, never
+  the one every unidentified client shares. `web/src/lib/login-hardening.test.ts`.
+- **SHIP-02 survey, `hostRunner` row — preview builds and the worker
+  environment.** Every command that runs on the agent's branch (`teploy
+  preview deploy`, `destroy`, `rollback`, the stale-checkout sweep) now runs
+  with an allowlisted environment (`previewRunner` in `src/deploy.ts`): what
+  `git` and `teploy` need to reach the target, nothing credential-shaped.
+  `rollbackDeploy` still read the full environment until this change.
+  `src/deploy.test.ts`.
+- **SHIP-02 survey, `LocalExecutor` row — the denylist gaps.** `secretEnvNames`
+  now catches `SHIP_GIT_TOKENS`, `PGPASSWORD`, `*_WEBHOOK_URL`, `*_NOTIFY_URL`,
+  and any value that is a URL with userinfo (`AI_GATEWAY_URL`, a proxy
+  setting). `src/guard.test.ts`. The uid-sharing half of that row is open
+  below.
+- **SHIP-02 / High — passwordless sudo in the sandboxes.** The three sandbox
+  images no longer install sudo, and PATH lists the root-owned system
+  directories before the user-owned `GOPATH/bin` / `CARGO_HOME/bin`; each
+  build fails if anything ahead of `/usr/bin` is writable by `ship`, if sudo
+  is present, or if `git` is not `/usr/bin/git`. A repository whose suite
+  needs root opts in with `--sandbox-user root`. The invariant was exercised
+  against a Debian 13 image: it passes clean and fails on each of the three
+  conditions.
+
+**Independent review of these fixes (2026-12-15) — all fixed in code on the same branch.**
+
+- *Allowlist widening (Medium):* `SHIP_GIT_TOKEN_ORIGIN` no longer seeds the
+  allowlist, and a `SHIP_GIT_TOKENS` origin no longer widens a narrower
+  `SHIP_REPO_ALLOWLIST` entry for the same origin (`src/repo-policy.test.ts`).
+- *Live `teploy.yml` bind (Medium):* `bind:` is the server's tailnet address;
+  `deploy/host/docker-wait-for-tailscale.conf` is the docker.service drop-in
+  for the reboot order (install it on the box BEFORE deploying);
+  `scripts/teploy-config.test.mjs`.
+- *Preview target (Medium):* `pinPreviewConfig` replaces every `teploy.*`
+  config in the preview worktree with the operator checkout's before
+  `teploy build` (`src/deploy.test.ts`).
+- *Credentialed git in the container (High):* below.
+- *Lows:* atomic session-key write; unique index on
+  `ship_web_sessions.session_hash` (PostgreSQL); capped login buckets;
+  webhooks refuse payloads older than the delivery TTL and release claims on
+  failure (the file ledger now remembers the whole TTL);
+  `http.followRedirects=false`; `/events` closes on revocation.
+
+**Re-review of the branch (2026-12-16) — fixed in code on the same branch.**
+
+- *Hanging test (High, red gate):* the planted `reference-transaction`
+  hook in `src/git-outside.test.ts` re-fired itself through its own
+  `update-ref`; it now acts once, and the test has a 60 s timeout.
+- *Push read-back could exhaust worker memory (Medium):* the bundle was
+  sized in the workspace, then read whole with `getFile`; an agent process
+  could swap it for `/dev/zero` or a huge sparse file in between. The worker
+  now reads it back with `pullBounded` — `dd` + `base64` through exec, 8 MiB
+  per exec with the output capped, straight to disk, stopping past
+  `SHIP_GIT_BUNDLE_MAX_BYTES`, refusing a symlink or anything not a regular
+  file. `getFile` is no longer used by the tier-2 path.
+- *Staging races (Low-Med):* staging creation now runs under the lock,
+  clones into a temp dir and renames into place; the lock is also
+  cross-process (`<dir>.lock`, O_EXCL, holder pid; a dead holder's or a
+  30-minute-old lock is taken over).
+- *Staging growth (Low):* a refused push drops the cached ref it created;
+  cached refs older than 3 days are dropped (times on the worker's clock,
+  not commit dates); `git gc --prune=now` at most daily. The sweep also
+  removes a crashed clone's temp dir or bundle.
+- *Login bucket count (Low):* past 10 000 buckets those whose newest hit has
+  left the window go; past 20 000 the least recently used unlocked ones go
+  (a lock is never evicted); the username key is a fixed-length hash.
+- *Tests and the real state dir (Info):* root and web `pnpm test` preload a
+  throwaway `TEPLOY_SHIP_STATE` (and git staging dir); both suites run clean
+  with `HOME` pointed at an empty directory.
+- *Whole-file `getFile` reads elsewhere (closed 2026-12-16, same branch):*
+  every worker read of a workspace file now goes through
+  `src/bounded-read.ts` (the push read-back's mechanism, generalised: `dd` +
+  `base64` through exec, a per-caller byte cap, symlinks and non-regular
+  files refused) — no executor or daemon change, so no Neutron release. The
+  edit tool (8 MiB; the agent names the file: `truncate -s 50G f` then an
+  edit of `f` used to exhaust the worker), the code index (its 100 KB
+  per-file cap), stack detection (the manifest/lockfile caps), look
+  screenshots/page text/recordings, the ladder's screenshots, flow text and
+  recordings, and the critic's `read_file` (1 MiB). Pinned by
+  `src/editor.test.ts` (a 50 GiB sparse file and a symlink to /dev/zero) and
+  `src/bounded-read.test.ts`. The tier-2 lock takeover now checks the inode
+  it judged stale and judges pids only from the same host and boot; a push
+  re-times the cached refs it hands out and pins its sha before the
+  workspace bundles.
+
+**SHIP-02 tier 2 — credentialed git moved out of the agent's container (fixed in code 2026-12-15, live proof owed).**
+`src/git-outside.ts`, default on (`SHIP_GIT_OUTSIDE_SANDBOX`). Every clone,
+fetch and push that carries the forge credential now runs on the WORKER, in a
+staging repository Ship owns (`SHIP_GIT_STAGING_DIR`, default
+`<state>/git-staging/<sha256(clone URL)>`, 0700), through the same tier-1
+`hardenedGitScript`. Objects cross as git bundles over the executor's
+existing `putFile` one way and a capped, chunked read through exec the other:
+
+- *fetch / clone / warm reuse / PR head / fork point / base sha:* the worker
+  fetches (depth 50) into staging, bundles exactly what the workspace lacks
+  (the workspace's own ref tips are the exclusions; staging's shallow
+  boundary travels with it), and the workspace runs a credential-free
+  `git fetch <bundle>`. The resulting ref is checked against the sha the
+  worker fetched, and callers use the worker's sha (`recordBaseSha`, the
+  rebase target) — no longer a value read back from the workspace.
+  A clone is `git init` + that fetch + checkout, and still refuses a
+  non-empty directory as `git clone` did.
+- *push / rebase force-with-lease:* the workspace (credential-free) bundles
+  `<sha> --not <every tip staging holds>`; the worker size-checks it
+  (`SHIP_GIT_BUNDLE_MAX_BYTES`, 256 MiB, before and while reading it back
+  with `pullBounded`, never `getFile`),
+  `bundle verify`s it, requires it to name exactly the sha the harness read,
+  fetches it into staging with `transfer.fsckObjects`, and pushes that sha.
+- No step names changed (`repo-setup`, `repo-push`, `repo-pr`), so the
+  upgrade fence is untouched. The worker sweeps staging repositories unused
+  for 7 days at start, and logs a warning when the switch is off.
+
+Pinned by `src/git-hardened.test.ts` (all 26 rigged workspaces now run in
+both modes against a forge that requires the credential; on the default path
+no workspace exec carries the credential in its environment or argv — fails
+on the old code) and `src/git-outside.test.ts` (end-to-end clone → commit →
+push with no credentialed git in the workspace and no transfer files left;
+incremental fetch sends only new objects; a workspace that moves the fetched
+ref, or swaps the push bundle, is caught; the size cap; the sweep).
+
+What this does NOT close, and what is owed:
+
+- **Live proof owed:** one clone → push → rebase → follow-up through the real
+  sandbox daemon on a private Forgejo repository and on GitHub. The daemon's
+  file API (`putFile`) and the exec read-back were not exercised with multi-MiB bundles here; measure the
+  real ceiling on a large repository before trusting the 256 MiB default.
+- Behaviour changes: the workspace no longer receives tags (fetches are
+  `--no-tags`); a fetch whose new commits' parents lie beyond the
+  workspace's shallow boundary fails at the bundle's prerequisites where an
+  in-container fetch would have negotiated (rare: a branch forked >50
+  commits back); a workspace cloned in-container before the upgrade (a warm
+  volume) may share no tips with staging — the push then fails verification
+  naming missing history rather than pushing. A cold run fixes all three.
+- `SHIP_GIT_OUTSIDE_SANDBOX=off` keeps the old in-container path reachable
+  (and `SHIP_GIT_CREDENTIAL=argv` with it). Delete both after the live proof.
+- Staging is locked across processes by a lockfile (2026-12-16 re-review);
+  the lockfile's staleness check reads a pid, so two worker HOSTS sharing one
+  state directory over a network filesystem would rely on the 30-minute age
+  rule alone. The live deployment runs one worker.
+- The worker now runs git over agent-authored objects (a pushed bundle) —
+  the trust any forge gives a pusher, less than `teploy build` on the agent's
+  branch already gets. The forge-API calls (PR, comments) already ran on the
+  worker.
+- A local executor still shares the worker's uid (SHIP-07); this change is
+  about sandbox executors.
+
+Until the live proof, the 2026-11-14 advice still stands as defence in
+depth: a fine-grained single-repository token and a protected default branch.
+
+**Still open — the rest of the audit.**
+
+| Item | What is open | Plan |
+|---|---|---|
+| S-8 | The web container's environment holds the worker secrets. `teploy-ship web` deletes a denylist from the child's environment, but PID 1 keeps its original environment block (`/proc/1/environ`) and the denylist misses names (`ANTHROPIC_AUTH_TOKEN`, `CODEX_API_KEY`, `PGPASSWORD`, …). | (a) Per-process `env` in teploy, so worker-only secrets are never injected into web — the real fix, it belongs to the deploy tool. (b) In Ship meanwhile: replace the denylist with an allowlist for the web child, generated from the flag reference's web side; and scrub PID 1 too, with an entrypoint that unsets the worker-only names before `exec node`, generated at image build from the same list. |
+| SHIP-02 survey | A local executor's children share the worker's uid, so they can read `/proc/<worker>/environ` whatever the denylist says. Preview builds run as the worker user too and can read its home. | Run preview builds (and anything else that executes the agent's branch) in their own container or uid. Needs a decision on where `teploy build` runs. |
+| L8 item 4 | Preview containers have unrestricted egress. | A `teploy preview deploy` option that attaches the preview to an egress-restricted network (the sandbox egress bridge, or a per-preview `--internal` network with a allowlist), on by default for previews Ship created. |
+| S-9 | CSP allows `unsafe-inline` for 5 inline scripts. | Nonces or hashes per page in `web/src/lib/csp.ts`; no XSS sink was found, so this is defence in depth. |
+| S-10 | The Rust sandbox base is a moving tag (a documented decision in `images/versions.json`), and the live worker names a mutable image tag. | Deploy-time: rebuild with `images/build.sh --tag <version>` and point `SHIP_SANDBOX_IMAGE` at the versioned tag. A digest pin for Rust needs a six-weekly bump owner; decide whether to take that on. |
+| S-11 | Sealed harness credentials use AES-256-GCM with a plain SHA-256 key and no AAD. | HKDF with a salt, and the row id as AAD. A format change: old rows need re-sealing or a read-both migration. |
+| S-12 | Dashboard traffic over tailnet HTTP. | `tailscale serve` — documented in DEPLOY.md, "Dashboard exposure"; an operator step, not code. |
+| Audit SHIP-K (5) | "Run logs are served unredacted" — not reproduced: the status, content and live views scrub (`web/src/lib/run-read.test.ts`, `run-access.test.ts`). | Ask the auditor which surface was seen. If it is the admin-only artifact download, that is by design and should be said in the docs. |
+| `src/join.ts` preflight | The forge check iterates `SHIP_REPO_ALLOWLIST` origins only, so a deployment that names its forges through `SHIP_GIT_TOKENS` (or `SHIP_GIT_TOKEN_ORIGIN`, which since the review no longer joins the allowlist) is told "no forge to check". | Derive the origins from `forgeOrigins` (worker.ts) instead of the raw variable. |
+| teploy-sandbox daemon | `AUDIT_WRITE` is kept for non-root runs only so sudo stays quiet (`internal/run/runtime.go`), and the integration test asserts the run user can `sudo`. | With no sudo in Ship's images, drop the capability and the assertion in the daemon repo. |
+
+**Deploy-time steps for the live instance** are in DEPLOY.md ("Rotating the
+master credential", "Dashboard exposure"); the short form: set `bind:` before
+the next `teploy deploy`; expect every browser session to sign in once;
+rebuild the sandbox images (`images/build.sh`) before the first run that
+should run without sudo; set `SHIP_SESSION_SECRET` or let the state directory
+hold the key — and make sure every web process shares that directory.
+
 ## 2026-12-02 — Read-audit retention (90 days) built; forge-qualified repository scopes deferred
 
 Two owner decisions (2026-12-02) on the lane 1.3a items below, each recorded

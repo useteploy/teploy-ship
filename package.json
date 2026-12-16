@@ -1,6 +1,6 @@
 {
   "name": "teploy-ship",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "description": "Teploy Ship — Teploy's coding agent: a CodeAct brain on the Neutron primitives. Issues in, PRs out, self-hosted.",
   "author": "Tyler",
@@ -60,7 +60,7 @@
     "dev": "tsc --watch",
     "lint": "tsc --noEmit --pretty false",
     "claims:check": "node scripts/claim-ledger.mjs --check",
-    "test": "pnpm run build && node --test --experimental-test-isolation=none \"dist/**/*.test.js\" && node --test \"swebench/*.test.mjs\" \"scripts/*.test.mjs\"",
+    "test": "pnpm run build && node --test --experimental-test-isolation=none --import ./dist/test-setup.js \"dist/**/*.test.js\" && node --test \"swebench/*.test.mjs\" \"scripts/*.test.mjs\"",
     "start": "node dist/cli.js",
     "scan:secrets": "node scripts/scan-secrets.mjs",
     "smoke": "pnpm run build && node scripts/smoke-e2e.mjs"

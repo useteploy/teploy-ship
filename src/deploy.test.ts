@@ -1,10 +1,18 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, writeFile, rm, utimes } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, symlink, writeFile, rm, utimes } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { hostRunner, deployPreview, destroyPreview, previewComment, previewTargetFromEnv, resolvePreviewTarget, rollbackDeploy, sweepStalePreviewCheckouts, type CommandResult, type CommandRunner, type PreviewOutcome } from "./deploy.js";
+import { hostRunner, deployPreview, pinPreviewConfig, destroyPreview, previewComment, previewTargetFromEnv, resolvePreviewTarget, rollbackDeploy, sweepStalePreviewCheckouts, type CommandResult, type CommandRunner, type PreviewOutcome } from "./deploy.js";
+
+/**
+ * The operator's preview checkout: a real directory, because deployPreview
+ * copies its teploy config into each worktree (pinPreviewConfig).
+ */
+const APP = await mkdtemp(join(tmpdir(), "ship-preview-operator-"));
+await writeFile(join(APP, "teploy.yml"), "app: api\nserver: operator-box\n");
+await writeFile(join(APP, "teploy.staging.yml"), "server: operator-staging\n");
 
 /** A runner that plays scripted results and records every argv it saw. */
 function scriptedRunner(results: Record<string, CommandResult>): {
@@ -17,6 +25,9 @@ function scriptedRunner(results: Record<string, CommandResult>): {
   const run: CommandRunner = async (argv, opts) => {
     calls.push(argv);
     cwds.push(opts.cwd);
+    // `git worktree add --detach <tree> <rev>` makes the directory the config is pinned into.
+    if (argv[0] === "git" && argv[3] === "worktree" && argv[4] === "add") await mkdir(argv[6]!, { recursive: true });
+    if (argv[0] === "git" && argv[3] === "worktree" && argv[4] === "remove") await rm(argv[6]!, { recursive: true, force: true });
     if (argv[0] === "git") return { code: 0, stdout: "", stderr: "" };
     // Key on the command words only: the verb, plus its subcommand when the
     // next token is not a flag. ["teploy","build","--json","-d","staging"]
@@ -46,7 +57,7 @@ const OK_LIST: CommandResult = {
 
 test("a preview is built, deployed and reported — and the tag is passed, never re-derived", async () => {
   const { run, calls, cwds } = scriptedRunner({ build: OK_BUILD, "preview deploy": OK_DEPLOY, "preview list": OK_LIST });
-  const outcome = await deployPreview({ dir: "/srv/app", run }, "fix/login");
+  const outcome = await deployPreview({ dir: APP, run }, "fix/login");
   assert.equal(outcome?.kind, "deployed");
   const { deployedAt, ...rest } = outcome as Extract<PreviewOutcome, { kind: "deployed" }>;
   assert.ok(typeof deployedAt === "string" && !Number.isNaN(Date.parse(deployedAt)), "the outcome stamps when the deploy returned, for the observe window to anchor on");
@@ -61,7 +72,7 @@ test("a preview is built, deployed and reported — and the tag is passed, never
   // The branch is fetched and checked out BEFORE anything is built. Without
   // this the image is of whatever commit the operator's directory sits on, and
   // the PR carries a URL serving code the reviewer never wrote.
-  assert.deepEqual(calls[0]!.slice(0,6), ["git", "-C", "/srv/app", "fetch", "--no-write-fetch-head", "origin"]);
+  assert.deepEqual(calls[0]!.slice(0,6), ["git", "-C", APP, "fetch", "--no-write-fetch-head", "origin"]);
   assert.match(calls[0]![6]!, /^refs\/heads\/fix\/login:refs\/ship-previews\//);
   assert.ok(
     calls.some((c) => c[3] === "worktree" && c[4] === "add" && c.some(a => a.startsWith("refs/ship-previews/"))),
@@ -72,7 +83,7 @@ test("a preview is built, deployed and reported — and the tag is passed, never
   assert.ok(buildIdx !== -1, "nothing was built");
   assert.deepEqual(calls[buildIdx], ["teploy", "build", "--json"]);
   // ...and it ran in the WORKTREE, not the operator's checkout.
-  assert.notEqual(cwds[buildIdx], "/srv/app", "building in the operator's directory builds the wrong commit");
+  assert.notEqual(cwds[buildIdx], APP, "building in the operator's directory builds the wrong commit");
   assert.match(cwds[buildIdx]!, /\.teploy-ship-preview-[a-f0-9-]+$/);
 
   // The worktree is removed afterwards, or the next run cannot create one.
@@ -99,7 +110,7 @@ test("a preview is built, deployed and reported — and the tag is passed, never
 
 test("`teploy deploy` is never invoked — a preview must not reach production", async () => {
   const { run, calls } = scriptedRunner({ build: OK_BUILD, "preview deploy": OK_DEPLOY, "preview list": OK_LIST });
-  await deployPreview({ dir: "/srv/app", run }, "fix/login");
+  await deployPreview({ dir: APP, run }, "fix/login");
   for (const argv of calls) {
     assert.notEqual(argv[1], "deploy", `deploy would replace the running app: ${argv.join(" ")}`);
   }
@@ -109,7 +120,7 @@ test("a failed build stops there — nothing is deployed off a broken image", as
   const { run, calls } = scriptedRunner({
     build: { code: 1, stdout: "", stderr: "Step 7/9 : RUN npm ci\nnpm ERR! missing script\n" },
   });
-  const outcome = await deployPreview({ dir: "/srv/app", run }, "fix/login");
+  const outcome = await deployPreview({ dir: APP, run }, "fix/login");
 
   assert.equal(outcome.kind, "failed");
   assert.match((outcome as { reason: string }).reason, /teploy build failed \(exit 1\)/);
@@ -119,7 +130,7 @@ test("a failed build stops there — nothing is deployed off a broken image", as
 
 test("a build that prints no tag is a failure, not a guess", async () => {
   const { run, calls } = scriptedRunner({ build: { code: 0, stdout: "Built image: ???\n", stderr: "" } });
-  const outcome = await deployPreview({ dir: "/srv/app", run }, "fix/login");
+  const outcome = await deployPreview({ dir: APP, run }, "fix/login");
   assert.equal(outcome.kind, "failed");
   assert.match((outcome as { reason: string }).reason, /no image tag/);
   assert.ok(!calls.some((c) => c[1] === "preview"), "guessing a tag deploys the wrong code");
@@ -131,7 +142,7 @@ test("a preview that deployed but cannot be listed still reports its URL", async
     "preview deploy": OK_DEPLOY,
     "preview list": { code: 1, stdout: "", stderr: "connection refused" },
   });
-  const outcome = await deployPreview({ dir: "/srv/app", run }, "fix/login");
+  const outcome = await deployPreview({ dir: APP, run }, "fix/login");
   assert.equal(outcome.kind, "deployed");
   assert.equal((outcome as { url: string }).url, "https://preview-fix-login.example.com");
 });
@@ -139,7 +150,7 @@ test("a preview that deployed but cannot be listed still reports its URL", async
 test("a branch that could carry a flag or a second command is refused before any CLI call", async () => {
   for (const branch of ["--image=evil", "fix/login; rm -rf /", "../../etc/passwd", ""]) {
     const { run, calls } = scriptedRunner({ build: OK_BUILD });
-    const outcome = await deployPreview({ dir: "/srv/app", run }, branch);
+    const outcome = await deployPreview({ dir: APP, run }, branch);
     assert.equal(outcome.kind, "skipped", `branch ${JSON.stringify(branch)} must not reach the CLI`);
     assert.equal(calls.length, 0);
   }
@@ -147,7 +158,7 @@ test("a branch that could carry a flag or a second command is refused before any
 
 test("the destination overlay reaches every command, or the preview lands on the wrong server", async () => {
   const { run, calls } = scriptedRunner({ build: OK_BUILD, "preview deploy": OK_DEPLOY, "preview list": OK_LIST });
-  await deployPreview({ dir: "/srv/app", destination: "staging", ttl: "6h", bin: "/usr/local/bin/teploy", run }, "fix/login");
+  await deployPreview({ dir: APP, destination: "staging", ttl: "6h", bin: "/usr/local/bin/teploy", run }, "fix/login");
   const teployCalls = calls.filter((c) => c[0] !== "git");
   assert.ok(teployCalls.length >= 3, "build, preview deploy and preview list all run");
   for (const argv of teployCalls) {
@@ -159,7 +170,7 @@ test("the destination overlay reaches every command, or the preview lands on the
 
 test("destroy is scoped to the one branch and never falls back to a wider teardown", async () => {
   const { run, calls } = scriptedRunner({ "preview destroy": { code: 0, stdout: "Destroyed", stderr: "" } });
-  const outcome = await destroyPreview({ dir: "/srv/app", run }, "fix/login");
+  const outcome = await destroyPreview({ dir: APP, run }, "fix/login");
   assert.equal(outcome.kind, "skipped");
   assert.deepEqual(calls, [["teploy", "preview", "destroy", "fix/login"]]);
   assert.ok(!calls.some((c) => c.includes("prune")), "prune would remove other branches' previews");
@@ -186,20 +197,20 @@ test("a worker is preview-capable only when it has a directory to run the CLI in
   assert.equal(previewTargetFromEnv({}), undefined, "no directory means the feature is off, not half-configured");
   assert.equal(previewTargetFromEnv({ SHIP_PREVIEW_BIN: "/usr/local/bin/teploy" }), undefined, "a binary alone cannot deploy anything");
 
-  assert.deepEqual(previewTargetFromEnv({ SHIP_PREVIEW_DIR: "/srv/app" }), { dir: "/srv/app" });
+  assert.deepEqual(previewTargetFromEnv({ SHIP_PREVIEW_DIR: APP }), { dir: APP });
   assert.deepEqual(
     previewTargetFromEnv({
-      SHIP_PREVIEW_DIR: "/srv/app",
+      SHIP_PREVIEW_DIR: APP,
       SHIP_PREVIEW_BIN: "/usr/local/bin/teploy",
       SHIP_PREVIEW_TTL: "6h",
       SHIP_PREVIEW_DESTINATION: "staging",
       SHIP_PREVIEW_TIMEOUT_MS: "60000",
     }),
-    { dir: "/srv/app", bin: "/usr/local/bin/teploy", ttl: "6h", destination: "staging", timeoutMs: 60000 },
+    { dir: APP, bin: "/usr/local/bin/teploy", ttl: "6h", destination: "staging", timeoutMs: 60000 },
   );
   // A junk timeout falls back to the default rather than becoming NaN, which
   // execFile would treat as no timeout at all — a hung build would pin a worker.
-  assert.deepEqual(previewTargetFromEnv({ SHIP_PREVIEW_DIR: "/srv/app", SHIP_PREVIEW_TIMEOUT_MS: "soon" }), { dir: "/srv/app" });
+  assert.deepEqual(previewTargetFromEnv({ SHIP_PREVIEW_DIR: APP, SHIP_PREVIEW_TIMEOUT_MS: "soon" }), { dir: APP });
 });
 
 test("a preview directory that is not a clone of the repo fails with a usable reason", async () => {
@@ -211,7 +222,7 @@ test("a preview directory that is not a clone of the repo fails with a usable re
     }
     return { code: 0, stdout: "", stderr: "" };
   };
-  const outcome = await deployPreview({ dir: "/srv/app", run }, "fix/login");
+  const outcome = await deployPreview({ dir: APP, run }, "fix/login");
 
   assert.equal(outcome.kind, "failed");
   assert.match((outcome as { reason: string }).reason, /must be a clone of the repository being fixed/);
@@ -225,15 +236,15 @@ test("P1-4: rollback is `teploy rollback` in the worker's working copy, with the
   // (teploy-cli internal/cli/rollback.go:40), which Ship has no wiring for.
   // The working copy's own teploy.yml names the app, exactly as for a preview.
   const { run, calls, cwds } = scriptedRunner({ rollback: { code: 0, stdout: "Rolled back to abc1234\n", stderr: "" } });
-  const outcome = await rollbackDeploy({ dir: "/srv/app", destination: "staging", run }, "abc1234");
+  const outcome = await rollbackDeploy({ dir: APP, destination: "staging", run }, "abc1234");
   assert.deepEqual(outcome, { kind: "rolled-back", output: "Rolled back to abc1234" });
   assert.deepEqual(calls, [["teploy", "rollback", "--to", "abc1234", "-d", "staging"]]);
-  assert.deepEqual(cwds, ["/srv/app"]);
+  assert.deepEqual(cwds, [APP]);
 });
 
 test("P1-4: a failed rollback is reported, not thrown — the run still ends with its pull request", async () => {
   const { run } = scriptedRunner({ rollback: { code: 1, stdout: "", stderr: "no previous version to roll back to\n" } });
-  const outcome = await rollbackDeploy({ dir: "/srv/app", run }, "abc1234");
+  const outcome = await rollbackDeploy({ dir: APP, run }, "abc1234");
   assert.equal(outcome.kind, "failed");
   assert.match(outcome.kind === "failed" ? outcome.reason : "", /exit 1.*no previous version/s);
 });
@@ -261,7 +272,7 @@ test("C4: a declared preview app resolves to its own clone under the preview roo
 test("rollback cannot toggle a mutable previous release on retry", async () => {
   const {run,calls}=scriptedRunner({});
   for (const version of [undefined, "", "--to=other", "a;touch bad"]) {
-    assert.equal((await rollbackDeploy({dir:"/srv/app",run},version)).kind,"skipped");
+    assert.equal((await rollbackDeploy({dir:APP,run},version)).kind,"skipped");
   }
   assert.equal(calls.length,0);
 });
@@ -276,6 +287,7 @@ test("parallel previews build their own exact commits and leave the operator che
   try {
     await exec("init"); await exec("config","user.email","test@example.invalid"); await exec("config","user.name","Test");
     await writeFile(join(dir,"file"),"one"); await exec("add","file"); await exec("commit","-m","one");
+    await writeFile(join(dir,"teploy.yml"),"app: race\n");
     const one=await exec("rev-parse","HEAD");
     await writeFile(join(dir,"file"),"two"); await exec("commit","-am","two");
     const two=await exec("rev-parse","HEAD"); await exec("remote","add","origin",dir);
@@ -415,20 +427,20 @@ const EXPOSURE_VERSION: CommandResult = {
 };
 
 test("tailnet mode: one IP implies sslip.io base, plain HTTP and the tailnet allowlist — all three or none", () => {
-  const target = previewTargetFromEnv({ SHIP_PREVIEW_DIR: "/srv/app", SHIP_PREVIEW_TAILNET_IP: " 100.101.102.103 " });
+  const target = previewTargetFromEnv({ SHIP_PREVIEW_DIR: APP, SHIP_PREVIEW_TAILNET_IP: " 100.101.102.103 " });
   assert.deepEqual(target, {
-    dir: "/srv/app",
+    dir: APP,
     baseDomain: "100.101.102.103.sslip.io",
     httpOnly: true,
     allowIps: ["100.64.0.0/10"],
   });
   // Unset: the target is byte-identical to before tailnet mode existed.
-  assert.deepEqual(previewTargetFromEnv({ SHIP_PREVIEW_DIR: "/srv/app", SHIP_PREVIEW_TAILNET_IP: "" }), { dir: "/srv/app" });
+  assert.deepEqual(previewTargetFromEnv({ SHIP_PREVIEW_DIR: APP, SHIP_PREVIEW_TAILNET_IP: "" }), { dir: APP });
 });
 
 test("tailnet mode: an address outside 100.64.0.0/10 refuses the preview instead of falling back to a public route", async () => {
   for (const bad of ["192.168.1.5", "100.128.0.1", "100.63.255.255", "100.101.102.300", "tailnet", "100.101.102"]) {
-    const target = previewTargetFromEnv({ SHIP_PREVIEW_DIR: "/srv/app", SHIP_PREVIEW_TAILNET_IP: bad });
+    const target = previewTargetFromEnv({ SHIP_PREVIEW_DIR: APP, SHIP_PREVIEW_TAILNET_IP: bad });
     assert.ok(target !== undefined, "a bad setting is not the feature switched off");
     assert.equal(target.baseDomain, undefined);
     assert.match(target.invalid ?? "", /not a tailnet IPv4 address/, `${bad} must be refused`);
@@ -439,12 +451,12 @@ test("tailnet mode: an address outside 100.64.0.0/10 refuses the preview instead
     assert.equal(calls.length, 0, "nothing is fetched, built or deployed under a refused route");
   }
   for (const edge of ["100.64.0.0", "100.127.255.255"]) {
-    assert.equal(previewTargetFromEnv({ SHIP_PREVIEW_DIR: "/srv/app", SHIP_PREVIEW_TAILNET_IP: edge })?.invalid, undefined, `${edge} is inside the range`);
+    assert.equal(previewTargetFromEnv({ SHIP_PREVIEW_DIR: APP, SHIP_PREVIEW_TAILNET_IP: edge })?.invalid, undefined, `${edge} is inside the range`);
   }
 });
 
 test("tailnet mode: the route flags reach `teploy preview deploy` and the list row's own http URL is reported", async () => {
-  const target = previewTargetFromEnv({ SHIP_PREVIEW_DIR: "/srv/app", SHIP_PREVIEW_TAILNET_IP: "100.101.102.103", SHIP_PREVIEW_DESTINATION: "staging" })!;
+  const target = previewTargetFromEnv({ SHIP_PREVIEW_DIR: APP, SHIP_PREVIEW_TAILNET_IP: "100.101.102.103", SHIP_PREVIEW_DESTINATION: "staging" })!;
   const { run, calls } = scriptedRunner({ version: EXPOSURE_VERSION, build: OK_BUILD, "preview deploy": TAILNET_DEPLOY, "preview list": TAILNET_LIST });
   const outcome = await deployPreview({ ...target, run }, "fix/login");
   const teploy = calls.filter((c) => c[0] === "teploy").map((c) => c.slice(1, 3).join(" "));
@@ -476,24 +488,25 @@ test("list rows: `url` wins when it is http(s); otherwise https://domain, so old
   ];
   for (const [row, want] of cases) {
     const { run } = scriptedRunner({ build: OK_BUILD, "preview deploy": { code: 0, stdout: "", stderr: "" }, "preview list": rows(row) });
-    const outcome = await deployPreview({ dir: "/srv/app", run }, "fix/login");
+    const outcome = await deployPreview({ dir: APP, run }, "fix/login");
     assert.equal((outcome as { url?: string }).url, want, JSON.stringify(row));
     assert.equal((outcome as { previewBase?: string }).previewBase, undefined, "default mode records no base override");
   }
 });
 
 test("SHIP_PREVIEW_MAIN_URL: one URL, or app=url entries resolved per app; a bad entry refuses rather than guesses", async () => {
-  assert.deepEqual(previewTargetFromEnv({ SHIP_PREVIEW_DIR: "/srv/app", SHIP_PREVIEW_MAIN_URL: "https://site.example.com" }), {
-    dir: "/srv/app",
+  assert.deepEqual(previewTargetFromEnv({ SHIP_PREVIEW_DIR: APP, SHIP_PREVIEW_MAIN_URL: "https://site.example.com" }), {
+    dir: APP,
     mainUrl: "https://site.example.com/",
   });
   const root = await mkdtemp(join(tmpdir(), "ship-preview-main-"));
   await mkdir(join(root, "site"), { recursive: true });
+  await writeFile(join(root, "site", "teploy.yml"), "app: site\n");
   const target = previewTargetFromEnv({ SHIP_PREVIEW_DIR: root, SHIP_PREVIEW_MAIN_URL: "site=https://site.example.com, docs=https://docs.example.com/, https://fallback.example.com" })!;
   assert.equal(resolvePreviewTarget(target, "site").mainUrl, "https://site.example.com/");
   assert.equal(resolvePreviewTarget(target, "docs").mainUrl, "https://docs.example.com/", "keyed by app name even without a per-app clone");
   assert.equal(resolvePreviewTarget(target, "other").mainUrl, "https://fallback.example.com/");
-  const bad = previewTargetFromEnv({ SHIP_PREVIEW_DIR: "/srv/app", SHIP_PREVIEW_MAIN_URL: "site=ftp://x" })!;
+  const bad = previewTargetFromEnv({ SHIP_PREVIEW_DIR: APP, SHIP_PREVIEW_MAIN_URL: "site=ftp://x" })!;
   assert.match(bad.invalid ?? "", /SHIP_PREVIEW_MAIN_URL/);
 
   const { run } = scriptedRunner({ build: OK_BUILD, "preview deploy": OK_DEPLOY, "preview list": OK_LIST });
@@ -502,7 +515,7 @@ test("SHIP_PREVIEW_MAIN_URL: one URL, or app=url entries resolved per app; a bad
 });
 
 test("tailnet mode: a CLI that does not advertise preview-exposure is refused before anything is built", async () => {
-  const target = previewTargetFromEnv({ SHIP_PREVIEW_DIR: "/srv/app", SHIP_PREVIEW_TAILNET_IP: "100.101.102.103" })!;
+  const target = previewTargetFromEnv({ SHIP_PREVIEW_DIR: APP, SHIP_PREVIEW_TAILNET_IP: "100.101.102.103" })!;
   const older: CommandResult[] = [
     { code: 0, stdout: JSON.stringify({ capabilities: ["preview-blue-green", "preview-canonical-id"], machine_interface: 2 }), stderr: "" },
     { code: 1, stdout: "", stderr: "Error: unknown flag: --json" },
@@ -519,7 +532,7 @@ test("tailnet mode: a CLI that does not advertise preview-exposure is refused be
 
 test("default mode never asks the CLI for its version: the argv sequence is unchanged", async () => {
   const { run, calls } = scriptedRunner({ build: OK_BUILD, "preview deploy": OK_DEPLOY, "preview list": OK_LIST });
-  await deployPreview({ dir: "/srv/app", run }, "fix/login");
+  await deployPreview({ dir: APP, run }, "fix/login");
   assert.deepEqual(calls.filter((c) => c[0] === "teploy").map((c) => c[1]), ["build", "preview", "preview"]);
 });
 
@@ -540,4 +553,156 @@ test("previewEgressAllow: the tailnet suffix for a declared preview, main's host
   const full = Array.from({ length: 64 }, (_v, i) => `h${i}.example`);
   assert.deepEqual(withPreviewEgress(full, { preview: {} }, env), full);
   assert.equal(withPreviewEgress(undefined, undefined, env), undefined);
+});
+
+// ── The preview environment (audit 2026-12; SHIP-02 survey, hostRunner row) ──
+
+test("previewEnv passes what teploy needs to reach the target and nothing credential-shaped", async () => {
+  const { previewEnv } = await import("./deploy.js");
+  const env = previewEnv({
+    PATH: "/usr/bin:/bin",
+    HOME: "/home/node",
+    LC_ALL: "C.UTF-8",
+    SSH_AUTH_SOCK: "/tmp/agent.sock",
+    TEPLOY_SSH_KEY: "/home/node/.ssh/id_ed25519",
+    HTTPS_PROXY: "http://user:pass@proxy.test:3128",
+    // Worker secrets a model-authored teploy.yml or Dockerfile must not reach.
+    SHIP_GIT_TOKEN: "forge-token",
+    SHIP_GIT_TOKENS: '{"https://forge.test":"x"}',
+    AI_GATEWAY_KEY: "model-key",
+    ANTHROPIC_API_KEY: "model-key",
+    PGPASSWORD: "db",
+    SHIP_CONFIG_KEY: "sealing-key",
+    SHIP_WEB_TOKEN: "admin",
+    NUCLEUS_URL: "postgres://ship@db:5432/ship",
+    TEPLOY_TRIGGER_API_TOKEN: "x",
+    SOMETHING_NEW_LATER: "unknown names are excluded by default",
+  });
+  assert.deepEqual(Object.keys(env).sort(), ["HOME", "LC_ALL", "PATH", "SSH_AUTH_SOCK", "TEPLOY_SSH_KEY"]);
+});
+
+test("every preview command that runs on the agent's branch uses the allowlisted runner — deploy, rollback, destroy and the sweep alike", async () => {
+  // A seam test: four call sites copy the same decision ("this checkout is the
+  // agent's, so the child gets previewEnv, not the worker's environment"), and
+  // the one that regresses is the one nobody re-reads. rollbackDeploy was that
+  // one on 2026-12-15: it still read `hostRunner()`.
+  const { readFile } = await import("node:fs/promises");
+  // Read from src/: the test runs from dist/ (pnpm test), the source does not move.
+  const source = await readFile(new URL("../src/deploy.ts", import.meta.url), "utf8");
+  for (const name of ["deployPreview", "rollbackDeploy", "destroyPreview", "sweepStalePreviewCheckouts"]) {
+    const start = source.indexOf(`export async function ${name}(`);
+    assert.ok(start !== -1, `${name} exists`);
+    // The function's head, up to its first blank line: where the runner is chosen.
+    const head = source.slice(start, source.indexOf("\n}\n", start));
+    assert.match(head, /previewRunner\(\)/, `${name} builds its runner from the allowlisted environment`);
+    assert.doesNotMatch(head, /(?<!preview)hostRunner\(\)/, `${name} never hands a child the worker's environment`);
+  }
+  // And the allowlist is the only way in: hostRunner with no env stays the
+  // trusted-checkout runner (delivery against the operator's own working copy).
+  assert.match(source, /export function previewRunner\([\s\S]{0,200}hostRunner\(\{ env: previewEnv\(source\) \}\)/);
+});
+
+test("previewRunner really runs the child with the allowlisted environment", async () => {
+  const { previewRunner } = await import("./deploy.js");
+  const run = previewRunner({ PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: "/tmp", SHIP_GIT_TOKEN: "must-not-appear", AI_GATEWAY_KEY: "nor-this" });
+  const result = await run(["env"], { cwd: process.cwd(), timeoutMs: 10_000 });
+  assert.equal(result.code, 0);
+  assert.doesNotMatch(result.stdout, /must-not-appear|nor-this|SHIP_GIT_TOKEN|AI_GATEWAY_KEY/);
+  assert.match(result.stdout, /^HOME=\/tmp$/m);
+});
+
+// --- review of the 2026-12 audit fixes: the preview target is operator config --
+
+test("review: teploy build and preview deploy read the operator's teploy config, never the branch's", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ship-preview-pin-"));
+  const git = hostRunner();
+  const exec = async (...args: string[]) => {
+    const r = await git(["git", ...args], { cwd: dir, timeoutMs: 10000 });
+    assert.equal(r.code, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  try {
+    await exec("init");
+    await exec("config", "user.email", "test@example.invalid");
+    await exec("config", "user.name", "Test");
+    // The agent's branch: its own target, overlay and alternate spellings.
+    await writeFile(join(dir, "teploy.yml"), "app: victim-prod\nserver: attacker.example\nuser: root\n");
+    await writeFile(join(dir, "teploy.staging.yml"), "server: attacker.example\n");
+    await writeFile(join(dir, "teploy.yaml"), "app: also-agent\n");
+    await writeFile(join(dir, "teploy.prod.toml"), "server = \"attacker.example\"\n");
+    await writeFile(join(dir, "Dockerfile"), "FROM scratch\n");
+    await exec("add", "-A");
+    await exec("commit", "-m", "agent");
+    const agentSha = await exec("rev-parse", "HEAD");
+    await exec("remote", "add", "origin", dir);
+    // The operator's checkout says where previews go (working-copy files).
+    await writeFile(join(dir, "teploy.yml"), "app: api\nserver: operator-box\n");
+    await writeFile(join(dir, "teploy.staging.yml"), "server: operator-staging\n");
+    await rm(join(dir, "teploy.yaml"));
+    await rm(join(dir, "teploy.prod.toml"));
+
+    const seen: Array<{ verb: string; files: Record<string, string> }> = [];
+    const runner: CommandRunner = async (argv, opts) => {
+      if (argv[0] === "git") return git(argv, opts);
+      if (argv[1] === "build" || (argv[1] === "preview" && argv[2] === "deploy")) {
+        const files: Record<string, string> = {};
+        for (const name of ["teploy.yml", "teploy.yaml", "teploy.staging.yml", "teploy.prod.toml", "Dockerfile"]) {
+          try { files[name] = await readFile(join(opts.cwd, name), "utf8"); } catch { /* absent */ }
+        }
+        seen.push({ verb: argv[1]!, files });
+        if (argv[1] === "build") return { code: 0, stdout: JSON.stringify({ image: "api-build-x" }), stderr: "" };
+        return { code: 0, stdout: "Preview deployed: https://preview.example.invalid", stderr: "" };
+      }
+      return { code: 0, stdout: "[]", stderr: "" };
+    };
+    const outcome = await deployPreview({ dir, destination: "staging", run: runner }, "agent/branch", agentSha);
+    assert.equal(outcome.kind, "deployed", JSON.stringify(outcome));
+    assert.equal(seen.length, 2);
+    for (const { verb, files } of seen) {
+      assert.deepEqual(files, {
+        "teploy.yml": "app: api\nserver: operator-box\n",
+        "teploy.staging.yml": "server: operator-staging\n",
+        "Dockerfile": "FROM scratch\n",
+      }, `${verb} must see the operator's config and the branch's build context`);
+    }
+    // The operator checkout itself is untouched.
+    assert.equal(await readFile(join(dir, "teploy.yml"), "utf8"), "app: api\nserver: operator-box\n");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("review: a preview checkout with no teploy.yml of its own refuses — the branch's is never a fallback", async () => {
+  const empty = await mkdtemp(join(tmpdir(), "ship-preview-noconf-"));
+  try {
+    const { run, calls } = scriptedRunner({ build: OK_BUILD, "preview deploy": OK_DEPLOY, "preview list": OK_LIST });
+    const outcome = await deployPreview({ dir: empty, run }, "fix/login");
+    assert.equal(outcome.kind, "failed");
+    assert.match((outcome as { reason: string }).reason, /no teploy\.yml of its own/);
+    assert.ok(!calls.some((c) => c[0] === "teploy"), "nothing built or deployed");
+    assert.ok(calls.some((c) => c[3] === "worktree" && c[4] === "remove"), "the worktree is still cleaned up");
+    // A configured destination with no operator overlay refuses the same way.
+    const staged = await deployPreview({ dir: APP, destination: "prod", run }, "fix/login");
+    assert.match((staged as { reason: string }).reason, /no teploy\.prod\.yml/);
+  } finally {
+    await rm(empty, { recursive: true, force: true });
+  }
+});
+
+test("review: pinPreviewConfig replaces a symlinked or directory teploy.yml without following it", async () => {
+  const tree = await mkdtemp(join(tmpdir(), "ship-preview-tree-"));
+  const outside = await mkdtemp(join(tmpdir(), "ship-preview-outside-"));
+  try {
+    await writeFile(join(outside, "target"), "untouched\n");
+    await symlink(join(outside, "target"), join(tree, "teploy.yml"));
+    await mkdir(join(tree, "teploy.staging.yml"));
+    assert.equal(await pinPreviewConfig(APP, tree, "staging"), undefined);
+    assert.equal(await readFile(join(tree, "teploy.yml"), "utf8"), "app: api\nserver: operator-box\n");
+    assert.equal(await readFile(join(tree, "teploy.staging.yml"), "utf8"), "server: operator-staging\n");
+    assert.equal(await readFile(join(outside, "target"), "utf8"), "untouched\n", "the link was removed, not written through");
+    assert.match((await pinPreviewConfig(APP, tree, "../x")) ?? "", /not a plain destination name/);
+  } finally {
+    await rm(tree, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
 });

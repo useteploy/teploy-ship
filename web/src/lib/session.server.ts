@@ -1,16 +1,17 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 
-import { looksLikeApiToken, normalizeRole, roleAllows } from "teploy-ship/runtime";
-import type { ApiToken, ApiTokenStore, Role, TokenGrant } from "teploy-ship/runtime";
+import { looksLikeApiToken, normalizeRole, resolveSessionSecret, roleAllows } from "teploy-ship/runtime";
+import type { ApiToken, ApiTokenStore, Role, TokenGrant, WebSessionStore } from "teploy-ship/runtime";
 
 import { publicOrigin } from "./oidc.server.js";
 import { shipRuntime, webToken } from "./store.server.js";
 
 /**
  * Web-side identity + authorization for Ship, conforming to the Teploy RBAC
- * contract (admin/editor/viewer). Sessions are stateless signed cookies so the
- * web surface stays horizontally scalable (no shared session store) and the
- * principal maps 1:1 to a future OIDC claim.
+ * contract (admin/editor/viewer). A browser session is a signed cookie naming a
+ * server-side session row (WebSessionStore, in the shared store), so logout,
+ * password changes and "sign out everywhere" revoke it on the next request
+ * (audit 2026-12, S-2), and the principal maps 1:1 to an OIDC claim.
  *
  * Four ways to authenticate, in order:
  *   1. `Authorization: Bearer <SHIP_WEB_TOKEN>` — API + bootstrap, admin.
@@ -19,7 +20,7 @@ import { shipRuntime, webToken } from "./store.server.js";
  *      repositories in its allowlist. route-access.server.ts and
  *      run-access.server.ts decide what it may do; this file only
  *      establishes who it is.
- *   3. `ship_session` signed cookie — a logged-in user carrying their role.
+ *   3. `ship_session` signed cookie naming a live server-side session.
  *   4. Legacy `ship_token` cookie == SHIP_WEB_TOKEN — back-compat, admin.
  * The env SHIP_WEB_TOKEN is always an admin master credential, so an operator
  * is never locked out and existing API callers keep working. A scoped token
@@ -60,44 +61,63 @@ export interface Session extends Principal {
 }
 
 export const SESSION_COOKIE = "ship_session";
-const SESSION_TTL_S = 60 * 60 * 24 * 30;
+/**
+ * Idle lifetime: a cookie not presented for this long expires. Renewal (below)
+ * slides it while the browser is in use, but never past the absolute expiry.
+ */
+export const SESSION_IDLE_S = 60 * 60 * 24 * 3;
+/**
+ * Absolute lifetime, fixed at sign-in and held server-side in the session row
+ * (audit 2026-12, S-2). Sessions used to slide forward for ever in 30-day
+ * steps; now an active session still ends a week after sign-in.
+ */
+export const SESSION_ABSOLUTE_S = 60 * 60 * 24 * 7;
 /**
  * How long an SSO session may act on the role the IdP asserted at login.
  *
  * The role rides in the signed cookie, so a group removal, a disabled account,
- * or a demotion at the IdP had no effect until the cookie expired — up to 30
- * days of authority the IdP had already revoked. Bounding re-authentication
- * separately from cookie lifetime keeps the IdP roughly authoritative without
- * a server-side session store.
+ * or a demotion at the IdP had no effect until the cookie expired. Bounding
+ * re-authentication separately from cookie lifetime keeps the IdP roughly
+ * authoritative.
  */
 const SSO_REAUTH_S = 60 * 60 * 12;
 /**
- * Sessions are idle-sliding: a cookie in use is re-issued with a fresh 30-day
- * expiry, but at most once per this interval, so an active user is never
- * logged out and an idle one still expires 30 days after their last visit.
+ * A cookie in use is re-issued with a fresh idle expiry at most once per this
+ * interval, so an active user is not logged out mid-day and an idle one still
+ * expires SESSION_IDLE_S after their last visit.
  */
 const SESSION_RENEW_AFTER_S = 60 * 60 * 24;
 
 export { roleAllows };
 
+let resolvedSecret: { key: string; value: string } | null = null;
+
+/**
+ * The session signing key: SHIP_SESSION_SECRET when set, otherwise a random
+ * key generated on first boot and kept in the state directory (0600). It is
+ * never derived from SHIP_WEB_TOKEN any more (audit 2026-12, S-3): a captured
+ * cookie signed under SHA-256(token) was an offline oracle for the token.
+ * Resolved once per process (per env value / state directory).
+ */
+export function sessionSecretValue(): string {
+  const key = `${process.env.SHIP_SESSION_SECRET ?? ""}\0${process.env.TEPLOY_SHIP_STATE ?? ""}`;
+  if (resolvedSecret === null || resolvedSecret.key !== key) {
+    const secret = resolveSessionSecret();
+    if (secret.source === "generated") console.error(`[ship] generated a dashboard session signing key at ${secret.path} (SHIP_SESSION_SECRET is unset)`);
+    resolvedSecret = { key, value: secret.value };
+  }
+  return resolvedSecret.value;
+}
+
 function sessionSecret(): Buffer {
-  // Stable HMAC key derived from the server's web token (always set).
-  // SHIP_SESSION_SECRET overrides so sessions can survive a token rotation.
-  const base = process.env.SHIP_SESSION_SECRET ?? webToken();
-  return createHash("sha256").update(`ship-session:${base}`).digest();
+  return createHash("sha256").update(`ship-session:${sessionSecretValue()}`).digest();
 }
 
 /**
- * Fingerprint of the CURRENT master credential, stamped into every session.
- *
- * With SHIP_SESSION_SECRET set, session signatures stopped depending on
- * SHIP_WEB_TOKEN — which is the documented point (sessions survive a token
- * rotation) but had a consequence nobody wanted: a session minted with a
- * LEAKED token stayed valid, as unconditional admin, for the full 30-day
- * cookie lifetime. Rotation was not revocation. Sessions established via the
- * master credential now carry its fingerprint and die the moment it changes;
- * ordinary account sessions are unaffected, so rotation still does not log
- * everyone out.
+ * Fingerprint of the CURRENT master credential, stamped into every session
+ * established with it. A session minted with a leaked token dies the moment
+ * the token is rotated; ordinary account sessions are unaffected, so rotation
+ * does not log everyone out.
  */
 function credentialVersion(): string {
   return createHash("sha256").update(webToken()).digest("base64url").slice(0, 16);
@@ -178,15 +198,35 @@ export async function scopedTokenPrincipal(presented: string, deps?: ScopedToken
   return { user: scopedTokenUser(token.id), display: token.name, role: "viewer", token: grant };
 }
 
-// ── Stateless signed sessions ────────────────────────────────────────────
+// ── Signed cookies naming server-side sessions ───────────────────────────
 
-/** `rv` carries an SSO session's original re-auth deadline through a renewal;
- * omitted, a fresh one is set (login). */
-export function signSession(p: Principal, kind: SessionKind = "pw", now = Date.now(), rv?: number): string {
-  const iat = Math.floor(now / 1000);
-  const exp = iat + SESSION_TTL_S;
+/**
+ * The claims a session cookie carries. `sid` names the server-side row
+ * (WebSessionStore) that decides whether the session is still live; the rest
+ * is what a request needs without a second lookup. `exp` is the IDLE expiry.
+ */
+interface SessionClaims {
+  sid: string;
+  /** Seconds. Defaults to now. */
+  now?: number;
+  /** SSO re-auth deadline carried through a renewal; omitted = a fresh one. */
+  rv?: number;
+  /** Absolute expiry (seconds) — the idle expiry never passes it. */
+  ax?: number;
+}
+
+/**
+ * Sign a cookie value for `p`. Pure: it does not create the server-side row,
+ * so a value signed here for a `sid` the store never issued is refused by
+ * every request. `issueSession` is what sign-in uses.
+ */
+export function signSession(p: Principal, kind: SessionKind, opts: SessionClaims): string {
+  const iat = opts.now ?? Math.floor(Date.now() / 1000);
+  const idle = iat + SESSION_IDLE_S;
+  const exp = opts.ax !== undefined ? Math.min(idle, opts.ax) : idle;
   const payload = Buffer.from(
     JSON.stringify({
+      sid: opts.sid,
       u: p.user,
       ...(p.display !== undefined && p.display !== p.user ? { d: p.display } : {}),
       r: p.role,
@@ -197,26 +237,21 @@ export function signSession(p: Principal, kind: SessionKind = "pw", now = Date.n
       // account sessions would make rotation log every user out for nothing.
       ...(p.user === "token" ? { cv: credentialVersion() } : {}),
       // When the IdP's assertion must be refreshed (SSO only).
-      ...(kind === "sso" ? { rv: rv ?? iat + SSO_REAUTH_S } : {}),
+      ...(kind === "sso" ? { rv: opts.rv ?? iat + SSO_REAUTH_S } : {}),
     }),
   ).toString("base64url");
   const sig = createHmac("sha256", sessionSecret()).update(payload).digest("base64url");
   return `${payload}.${sig}`;
 }
 
-/** A verified session plus the claims renewal needs. */
-interface VerifiedSession extends Session {
+/** A cookie whose signature and claims check out — not yet checked against the store. */
+interface VerifiedClaims extends Session {
+  sid: string;
   iat?: number;
   rv?: number;
 }
 
-export function verifySession(token: string | null, now = Date.now()): Session | null {
-  const v = verifySessionClaims(token, now);
-  if (v === null) return null;
-  return { user: v.user, ...(v.display !== undefined ? { display: v.display } : {}), role: v.role, kind: v.kind };
-}
-
-function verifySessionClaims(token: string | null, now: number): VerifiedSession | null {
+function verifySessionClaims(token: string | null, now: number): VerifiedClaims | null {
   if (token === null || token === "") return null;
   const dot = token.indexOf(".");
   if (dot <= 0) return null;
@@ -232,6 +267,7 @@ function verifySessionClaims(token: string | null, now: number): VerifiedSession
   if (presented.length !== expected.length || !timingSafeEqual(presented, expected)) return null;
   try {
     const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as {
+      sid?: string;
       u?: string;
       r?: string;
       k?: string;
@@ -244,6 +280,9 @@ function verifySessionClaims(token: string | null, now: number): VerifiedSession
     const seconds = Math.floor(now / 1000);
     if (typeof claims.exp !== "number" || claims.exp < seconds) return null;
     if (typeof claims.u !== "string") return null;
+    // A cookie from before server-side sessions names no row, so nothing can
+    // revoke it: it is refused, and its holder signs in once more.
+    if (typeof claims.sid !== "string" || claims.sid === "") return null;
     // A master-credential session dies with the credential it was minted from.
     if (claims.u === "token" && claims.cv !== credentialVersion()) return null;
     const kind: SessionKind = claims.k === "sso" ? "sso" : "pw";
@@ -251,6 +290,7 @@ function verifySessionClaims(token: string | null, now: number): VerifiedSession
     // is where role and account status actually live.
     if (kind === "sso" && (typeof claims.rv !== "number" || claims.rv < seconds)) return null;
     return {
+      sid: claims.sid,
       user: claims.u,
       ...(typeof claims.d === "string" ? { display: claims.d } : {}),
       role: normalizeRole(claims.r),
@@ -261,6 +301,59 @@ function verifySessionClaims(token: string | null, now: number): VerifiedSession
   } catch {
     return null;
   }
+}
+
+async function sessionStore(deps?: { sessions?: WebSessionStore }): Promise<WebSessionStore> {
+  return deps?.sessions ?? (await shipRuntime()).webSessions;
+}
+
+/** A cookie that is signed, unexpired AND names a live server-side session of the same user and kind. */
+interface LiveSession extends VerifiedClaims {
+  /** Absolute expiry, seconds. */
+  ax: number;
+}
+
+async function liveSessionClaims(token: string | null, now: number, deps?: { sessions?: WebSessionStore }): Promise<LiveSession | null> {
+  const claims = verifySessionClaims(token, now);
+  if (claims === null) return null;
+  let row;
+  try {
+    row = await (await sessionStore(deps)).verify(claims.sid, new Date(now));
+  } catch {
+    // A session that "could not be checked" is not a session.
+    return null;
+  }
+  if (row === null) return null;
+  // The row is the authority on whose session this is. A signed cookie that
+  // names another user's row is not that user's session.
+  if (row.user !== claims.user || row.kind !== claims.kind) return null;
+  const ax = Math.floor(Date.parse(row.expiresAt) / 1000);
+  if (!Number.isFinite(ax)) return null;
+  return { ...claims, ax };
+}
+
+/**
+ * The session a cookie value names, or null. Checks the signature, the idle
+ * expiry, the master-credential pin, the SSO re-auth window, AND that the
+ * server-side session is live (not revoked, not past its absolute expiry).
+ */
+export async function verifySession(token: string | null, now = Date.now(), deps?: { sessions?: WebSessionStore }): Promise<Session | null> {
+  const v = await liveSessionClaims(token, now, deps);
+  if (v === null) return null;
+  return { user: v.user, ...(v.display !== undefined ? { display: v.display } : {}), role: v.role, kind: v.kind };
+}
+
+/**
+ * Start a session for `p`: create its server-side row and return the signed
+ * cookie VALUE. Sign-in (password, master token, SSO) goes through here.
+ */
+export async function issueSession(p: Principal, kind: SessionKind = "pw", now = Date.now(), deps?: { sessions?: WebSessionStore }): Promise<string> {
+  const store = await sessionStore(deps);
+  const created = await store.create({ user: p.user, kind, lifetimeSeconds: SESSION_ABSOLUTE_S }, new Date(now));
+  // Opportunistic cleanup of rows past their absolute expiry. Never blocks
+  // or fails a sign-in.
+  void store.prune(new Date(now)).catch(() => {});
+  return signSession(p, kind, { sid: created.sid, now: Math.floor(now / 1000), ax: Math.floor(Date.parse(created.session.expiresAt) / 1000) });
 }
 
 function readCookie(request: Request, name: string): string | null {
@@ -276,10 +369,12 @@ function readCookie(request: Request, name: string): string | null {
 
 /** Resolve the authenticated principal for a request, or null.
  *
- * For cookie sessions the role is re-derived from the user store on every
- * request, so a demotion or removal takes effect immediately rather than
- * lingering in a stateless cookie until it expires. The store is the source of
- * truth; the signed cookie only proves *who* you are, not *what* you may do. */
+ * For cookie sessions the server-side session row is checked on every
+ * request (logout, password change and "sign out everywhere" take effect on
+ * the next request), and for password sessions the role is re-derived from
+ * the user store, so a demotion or removal is immediate. The signed cookie
+ * only proves *which session* you hold, not that it is still valid or *what*
+ * you may do. */
 export async function currentUser(request: Request): Promise<Principal | null> {
   const auth = request.headers.get("authorization");
   const bearer = auth?.startsWith("Bearer ") === true ? auth.slice(7) : null;
@@ -291,14 +386,14 @@ export async function currentUser(request: Request): Promise<Principal | null> {
     if (scoped !== null) return scoped;
   }
 
-  const session = verifySession(readCookie(request, SESSION_COOKIE));
+  const session = await verifySession(readCookie(request, SESSION_COOKIE));
   if (session !== null) {
     // The bootstrap/master-credential session (token login) has no stored
     // account — it is always admin, like the bearer path.
     if (session.user === "token") return { user: "token", role: "admin" };
     // SSO sessions have no local account: the IdP is authoritative per-login and
-    // the role rides in the tamper-proof signed cookie. Trust it (bounded by the
-    // cookie TTL); re-authentication re-reads the role from the IdP.
+    // the role rides in the tamper-proof signed cookie, bounded by the re-auth
+    // window; re-authentication re-reads the role from the IdP.
     if (session.kind === "sso") {
       return { user: session.user, ...(session.display !== undefined ? { display: session.display } : {}), role: session.role };
     }
@@ -313,6 +408,45 @@ export async function currentUser(request: Request): Promise<Principal | null> {
   if (tokenMatches(readCookie(request, "ship_token"))) return { user: "token", role: "admin" };
 
   return null;
+}
+
+/** The session id the request's cookie names, when it is a live session. */
+export async function currentSessionId(request: Request, now = Date.now(), deps?: { sessions?: WebSessionStore }): Promise<string | null> {
+  return (await liveSessionClaims(readCookie(request, SESSION_COOKIE), now, deps))?.sid ?? null;
+}
+
+/**
+ * Revoke the session this request's cookie names (logout). Only a cookie with
+ * a valid signature is acted on: an unsigned value cannot revoke someone
+ * else's session by naming its id. Never throws — logout must always clear
+ * the browser's copy.
+ */
+export async function revokeRequestSession(request: Request, now = Date.now(), deps?: { sessions?: WebSessionStore }): Promise<void> {
+  const claims = verifySessionClaims(readCookie(request, SESSION_COOKIE), now);
+  if (claims === null) return;
+  try {
+    await (await sessionStore(deps)).revoke(claims.sid, new Date(now));
+  } catch {
+    // Best effort; the cookie is cleared regardless.
+  }
+}
+
+/**
+ * End every session `user` holds, optionally keeping the one this browser is
+ * using. Called on password change and admin reset, on account removal, and
+ * by "sign out everywhere". Returns how many were revoked.
+ */
+export async function revokeUserSessions(user: string, options: { exceptSid?: string; now?: number } = {}, deps?: { sessions?: WebSessionStore }): Promise<number> {
+  const store = await sessionStore(deps);
+  return store.revokeUser(user, {
+    ...(options.exceptSid !== undefined ? { exceptSid: options.exceptSid } : {}),
+    now: new Date(options.now ?? Date.now()),
+  });
+}
+
+/** The Set-Cookie that removes the session cookie from the browser. */
+export function clearSessionCookie(secure: boolean): string {
+  return [`${SESSION_COOKIE}=`, "Path=/", "HttpOnly", "SameSite=Lax", "Max-Age=0", ...(secure ? ["Secure"] : [])].join("; ");
 }
 
 // ── Route authorization ──────────────────────────────────────────────────
@@ -397,34 +531,45 @@ export function requestIsSecure(request: Request): boolean {
   return publicOrigin(request).startsWith("https://");
 }
 
-export function sessionSetCookie(p: Principal, secure: boolean, kind: SessionKind = "pw", now = Date.now(), rv?: number): string {
-  const parts = [
-    `${SESSION_COOKIE}=${signSession(p, kind, now, rv)}`,
-    "Path=/",
-    "HttpOnly",
-    "SameSite=Lax",
-    `Max-Age=${SESSION_TTL_S}`,
-  ];
+/** The Set-Cookie for a signed cookie value, expiring with its `exp` claim. */
+function cookieHeader(value: string, secure: boolean, now: number): string {
+  let maxAge = SESSION_IDLE_S;
+  try {
+    const exp = (JSON.parse(Buffer.from(value.slice(0, value.indexOf(".")), "base64url").toString("utf8")) as { exp?: number }).exp;
+    if (typeof exp === "number") maxAge = Math.max(0, exp - Math.floor(now / 1000));
+  } catch {
+    // Our own value; unreachable. The idle lifetime is the safe ceiling.
+  }
+  const parts = [`${SESSION_COOKIE}=${value}`, "Path=/", "HttpOnly", "SameSite=Lax", `Max-Age=${maxAge}`];
   if (secure) parts.push("Secure");
   return parts.join("; ");
 }
 
 /**
+ * Sign `p` in: create a server-side session and return its Set-Cookie. The
+ * cookie's Max-Age is the idle lifetime; the session row carries the
+ * absolute one.
+ */
+export async function sessionSetCookie(p: Principal, secure: boolean, kind: SessionKind = "pw", now = Date.now(), deps?: { sessions?: WebSessionStore }): Promise<string> {
+  return cookieHeader(await issueSession(p, kind, now, deps), secure, now);
+}
+
+/**
  * The Set-Cookie that slides a browser session forward, or null when none is due.
  *
- * Due when the cookie was issued more than SESSION_RENEW_AFTER_S ago (a cookie
- * without `iat` predates sliding and counts as old). Every revocation rule
- * still applies, because the cookie must first pass verifySession (signature,
- * expiry, the master-credential `cv` pin, the SSO `rv` window) and a password
- * session must still have its account — whose CURRENT role is what gets
- * signed. An SSO session keeps its original `rv`: sliding the cookie never
- * extends how long an IdP assertion is trusted. Bearer callers are not
- * browsers and get nothing.
+ * Due when the cookie was issued more than SESSION_RENEW_AFTER_S ago. Every
+ * revocation rule still applies, because the cookie must first be a live
+ * session (signature, idle expiry, the master-credential `cv` pin, the SSO
+ * `rv` window, and the server-side row: not revoked, not past its absolute
+ * expiry), and a password session must still have its account — whose CURRENT
+ * role is what gets signed. The renewed cookie names the SAME session id and
+ * never outlives the absolute expiry; an SSO session keeps its original `rv`.
+ * Bearer callers are not browsers and get nothing.
  */
-export async function renewedSessionCookie(request: Request, now = Date.now()): Promise<string | null> {
+export async function renewedSessionCookie(request: Request, now = Date.now(), deps?: { sessions?: WebSessionStore }): Promise<string | null> {
   const auth = request.headers.get("authorization");
   if (auth?.startsWith("Bearer ") === true && tokenMatches(auth.slice(7))) return null;
-  const s = verifySessionClaims(readCookie(request, SESSION_COOKIE), now);
+  const s = await liveSessionClaims(readCookie(request, SESSION_COOKIE), now, deps);
   if (s === null) return null;
   if (s.iat !== undefined && Math.floor(now / 1000) - s.iat < SESSION_RENEW_AFTER_S) return null;
   let principal: Principal;
@@ -436,7 +581,8 @@ export async function renewedSessionCookie(request: Request, now = Date.now()): 
     if (stored === null) return null;
     principal = { user: stored.username, role: stored.role };
   }
-  return sessionSetCookie(principal, requestIsSecure(request), s.kind, now, s.rv);
+  const value = signSession(principal, s.kind, { sid: s.sid, now: Math.floor(now / 1000), ax: s.ax, ...(s.rv !== undefined ? { rv: s.rv } : {}) });
+  return cookieHeader(value, requestIsSecure(request), now);
 }
 
 /**

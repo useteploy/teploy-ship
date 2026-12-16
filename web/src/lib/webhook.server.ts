@@ -1,4 +1,6 @@
-import { RepoNotAllowedError, proposeExternal } from "teploy-ship/runtime";
+import { createHash } from "node:crypto";
+
+import { DELIVERY_TTL_S, RepoNotAllowedError, proposeExternal } from "teploy-ship/runtime";
 import type { ProposeInput } from "teploy-ship/runtime";
 import {
   builtinShadowEnabled,
@@ -88,6 +90,12 @@ export function parseJson<T>(body: string): T | null {
  * (X-GitHub-Delivery, X-Forgejo-Delivery / X-Gitea-Delivery) — recording it
  * before acting turns "signed" into "signed and seen once".
  *
+ * The id travels in a header OUTSIDE the signature, so on its own it stops a
+ * replay that keeps the id and not one that sends the captured bytes under a
+ * fresh id. Receivers therefore claim TWO keys: the id, and
+ * `claimDeliveryByBody` — identical signed bytes are the same delivery
+ * whatever id they travel under.
+ *
  * Returns true when the delivery is NEW (caller should proceed). Recording is
  * atomic, so two concurrent deliveries of the same id collapse to one winner.
  */
@@ -95,6 +103,118 @@ export async function claimDelivery(source: string, deliveryId: string | null): 
   if (deliveryId === null || deliveryId.trim() === "") return true; // nothing to dedupe on
   const runtime = await shipRuntime();
   return runtime.deliveries.claim(source, deliveryId.trim());
+}
+
+/**
+ * Claim the SIGNED BYTES of a delivery (audit 2026-12, S-6). True when no
+ * delivery with exactly these bytes was claimed before. A forge's delivery id
+ * is an unsigned header a replay can change; the body is what the HMAC covers.
+ */
+export async function claimDeliveryByBody(source: string, body: string): Promise<boolean> {
+  const runtime = await shipRuntime();
+  return runtime.deliveries.claim(`${source}-body`, `sha256:${createHash("sha256").update(body).digest("hex")}`);
+}
+
+/** A claimed delivery: give it back when processing failed, so the sender's retry is processed. */
+export interface WebhookClaim {
+  /**
+   * Run the receiver's work under the claim. A throw or a 5xx answer releases
+   * the claim (review of the 2026-12 audit fixes): the delivery was refused
+   * as a duplicate on the sender's retry even though it was never processed.
+   * A 4xx is an answer about the delivery itself and keeps it claimed.
+   */
+  settle(work: () => Promise<Response>): Promise<Response>;
+}
+
+/**
+ * Claim a forge/Observe delivery by its signed bytes AND its delivery id
+ * (S-6). Null when either was claimed before — a duplicate.
+ */
+export async function claimWebhookDelivery(source: string, body: string, deliveryId: string | null): Promise<WebhookClaim | null> {
+  const runtime = await shipRuntime();
+  const bodyKey = { source: `${source}-body`, id: `sha256:${createHash("sha256").update(body).digest("hex")}` };
+  if (!(await runtime.deliveries.claim(bodyKey.source, bodyKey.id))) return null;
+  const held = [bodyKey];
+  const id = deliveryId?.trim() ?? "";
+  if (id !== "") {
+    if (!(await runtime.deliveries.claim(source, id))) return null;
+    held.push({ source, id });
+  }
+  const release = async (): Promise<void> => {
+    for (const key of held) await runtime.deliveries.release?.(key.source, key.id).catch(() => undefined);
+  };
+  return {
+    async settle(work) {
+      let response: Response;
+      try {
+        response = await work();
+      } catch (error) {
+        await release();
+        throw error;
+      }
+      if (response.status >= 500) await release();
+      return response;
+    },
+  };
+}
+
+/** The oldest a forge or Observe payload may be, by its own timestamps: the delivery ledger's memory. */
+export const WEBHOOK_MAX_AGE_S = DELIVERY_TTL_S;
+
+/**
+ * Timestamps a forge or Observe payload carries about the event it reports:
+ * GitHub and Forgejo/Gitea issue, comment, review, pull request, workflow run
+ * and push shapes, and Observe's fire time. Only these paths — a `ping`'s
+ * hook.created_at says nothing about when it was sent.
+ */
+const PAYLOAD_TIME_PATHS: ReadonlyArray<readonly string[]> = [
+  ["issue", "updated_at"],
+  ["comment", "created_at"],
+  ["comment", "updated_at"],
+  ["review", "submitted_at"],
+  ["pull_request", "updated_at"],
+  ["pull_request", "merged_at"],
+  ["pull_request", "closed_at"],
+  ["workflow_run", "updated_at"],
+  ["head_commit", "timestamp"],
+  ["repository", "pushed_at"],
+  ["timestamp"],
+];
+
+function instantMs(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) return value < 1e11 ? value * 1000 : value;
+  if (typeof value === "string" && value !== "") {
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Refuse a signed payload whose own newest timestamp is older than
+ * WEBHOOK_MAX_AGE_S (review of the 2026-12 audit fixes). The replay claims
+ * expire after the ledger's TTL; past it, a captured body would be "new"
+ * again — unless the payload says it is old, which a forge's does. A payload
+ * with none of these timestamps is not refused here (the claims still hold
+ * for the TTL). Null when the payload may proceed.
+ */
+export function staleDeliveryRefusal(body: string, label: string, now = Date.now()): Response | null {
+  const payload = parseJson<Record<string, unknown>>(body);
+  if (payload === null || typeof payload !== "object") return null;
+  let newest: number | undefined;
+  const consider = (value: unknown): void => {
+    const ms = instantMs(value);
+    if (ms !== undefined && (newest === undefined || ms > newest)) newest = ms;
+  };
+  for (const path of PAYLOAD_TIME_PATHS) {
+    let node: unknown = payload;
+    for (const key of path) node = node !== null && typeof node === "object" ? (node as Record<string, unknown>)[key] : undefined;
+    consider(node);
+  }
+  const commits = (payload as { commits?: unknown }).commits;
+  if (Array.isArray(commits)) for (const commit of commits.slice(0, 50)) consider((commit as { timestamp?: unknown } | null)?.timestamp);
+  if (newest === undefined || now - newest <= WEBHOOK_MAX_AGE_S * 1000) return null;
+  return json(401, { title: `stale ${label} delivery`, detail: `the payload's newest timestamp is older than ${WEBHOOK_MAX_AGE_S}s` });
 }
 
 export function firstHeader(request: Request, ...names: string[]): string | null {
@@ -238,7 +358,9 @@ async function verifyTimestampedSignature(
   // actually signed rather than a header any caller can set.
   const sent = Number(timestamp);
   if (!Number.isFinite(sent)) return json(401, { title: `bad ${scheme.label} signature timestamp` });
-  const window = Number.isFinite(scheme.skew) && scheme.skew > 0 ? scheme.skew : 300;
+  // Never wider than the delivery ledger remembers a claim: past that, a
+  // replay inside the window would be a new delivery (review of the 2026-12 fixes).
+  const window = Math.min(Number.isFinite(scheme.skew) && scheme.skew > 0 ? scheme.skew : 300, WEBHOOK_MAX_AGE_S);
   if (Math.abs(Date.now() / 1000 - sent) > window) {
     return json(401, { title: `${scheme.label} delivery is outside the freshness window`, detail: `${window}s` });
   }

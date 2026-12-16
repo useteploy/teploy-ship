@@ -1,9 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-process.env.SHIP_WEB_TOKEN ??= "test-token";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-const { sessionSetCookie, sameOrigin, isMutating, signSession, verifySession } = await import("./session.server.js");
+process.env.SHIP_WEB_TOKEN ??= "test-token";
+process.env.TEPLOY_SHIP_STATE ??= mkdtempSync(join(tmpdir(), "ship-web-cookie-"));
+process.env.SHIP_STORE ??= "file";
+
+const { sessionSetCookie, sameOrigin, isMutating, issueSession, verifySession } = await import("./session.server.js");
 const { publicOrigin } = await import("./oidc.server.js");
 
 function req(headers: Record<string, string>, url = "http://ship.internal:7460/runs"): Request {
@@ -12,19 +18,24 @@ function req(headers: Record<string, string>, url = "http://ship.internal:7460/r
 
 // ── Cookie policy ────────────────────────────────────────────────────────
 
-test("session cookie is SameSite=Lax, so the SSO callback redirect carries it", () => {
-  const cookie = sessionSetCookie({ user: "ada", role: "editor" }, false);
+test("session cookie is SameSite=Lax, so the SSO callback redirect carries it", async () => {
+  const cookie = await sessionSetCookie({ user: "ada", role: "editor" }, false);
   assert.match(cookie, /SameSite=Lax/);
   // Strict is withheld on the cross-site-initiated navigation the IdP starts,
   // which would land the user on "/" with no session.
   assert.doesNotMatch(cookie, /SameSite=Strict/);
 });
 
-test("session cookie keeps HttpOnly and is Secure only when the origin is https", () => {
-  const insecure = sessionSetCookie({ user: "ada", role: "editor" }, false);
+test("session cookie keeps HttpOnly and is Secure only when the origin is https", async () => {
+  const insecure = await sessionSetCookie({ user: "ada", role: "editor" }, false);
   assert.match(insecure, /HttpOnly/);
   assert.doesNotMatch(insecure, /Secure/);
-  assert.match(sessionSetCookie({ user: "ada", role: "editor" }, true), /Secure/);
+  assert.match(await sessionSetCookie({ user: "ada", role: "editor" }, true), /Secure/);
+});
+
+test("the session cookie's Max-Age is the idle lifetime, not 30 days", async () => {
+  const cookie = await sessionSetCookie({ user: "ada", role: "editor" }, false);
+  assert.match(cookie, /Max-Age=259200(;|$)/, "3 days");
 });
 
 // ── CSRF ─────────────────────────────────────────────────────────────────
@@ -103,38 +114,39 @@ test("a malformed SHIP_PUBLIC_URL falls through instead of failing the login", (
   assert.equal(publicOrigin(req({ host: "ship.internal:7460" })), "http://ship.internal:7460");
 });
 
-test("TS-031: rotating SHIP_WEB_TOKEN kills master-credential sessions", () => {
-  process.env.SHIP_SESSION_SECRET = "a-stable-session-secret";
+const STABLE_SECRET = "a-stable-session-secret-of-32-chars-or-more";
+
+test("TS-031: rotating SHIP_WEB_TOKEN kills master-credential sessions", async () => {
+  process.env.SHIP_SESSION_SECRET = STABLE_SECRET;
   process.env.SHIP_WEB_TOKEN = "original-token";
-  const cookie = signSession({ user: "token", role: "admin" });
-  assert.equal(verifySession(cookie)?.user, "token", "valid while the credential is current");
+  const cookie = await issueSession({ user: "token", role: "admin" });
+  assert.equal((await verifySession(cookie))?.user, "token", "valid while the credential is current");
 
   // The documented reason for SHIP_SESSION_SECRET is that sessions survive a
   // token rotation — which also meant a session minted from a LEAKED token
-  // stayed admin for the full 30-day cookie life. Rotation is now revocation
-  // for that identity.
+  // stayed admin for the cookie's life. Rotation is revocation for that identity.
   process.env.SHIP_WEB_TOKEN = "rotated-token";
-  assert.equal(verifySession(cookie), null, "a session from the old credential is dead");
+  assert.equal(await verifySession(cookie), null, "a session from the old credential is dead");
 
   // Ordinary account sessions are NOT pinned, so rotation does not sign
   // everyone out — their role is re-read from the store on every request.
   process.env.SHIP_WEB_TOKEN = "original-token";
-  const userCookie = signSession({ user: "tyler", role: "editor" });
+  const userCookie = await issueSession({ user: "tyler", role: "editor" });
   process.env.SHIP_WEB_TOKEN = "rotated-token";
-  assert.equal(verifySession(userCookie)?.user, "tyler");
+  assert.equal((await verifySession(userCookie))?.user, "tyler");
 });
 
-test("TS-031: an SSO session stops being trusted once its re-auth window passes", () => {
-  process.env.SHIP_SESSION_SECRET = "a-stable-session-secret";
+test("TS-031: an SSO session stops being trusted once its re-auth window passes", async () => {
+  process.env.SHIP_SESSION_SECRET = STABLE_SECRET;
   process.env.SHIP_WEB_TOKEN = "t";
-  const now = Date.UTC(2026, 7, 1);
-  const cookie = signSession({ user: "https://idp.test#user-1", display: "tyler", role: "admin" }, "sso", now);
+  const now = Date.now();
+  const cookie = await issueSession({ user: "https://idp.test#user-1", display: "tyler", role: "admin" }, "sso", now);
 
-  const fresh = verifySession(cookie, now + 60_000);
+  const fresh = await verifySession(cookie, now + 60_000);
   assert.equal(fresh?.role, "admin");
   assert.equal(fresh?.display, "tyler", "the friendly name still rides along for display");
 
   // The IdP is where group membership and account status live; a role asserted
-  // at login must not stay authoritative for 30 days.
-  assert.equal(verifySession(cookie, now + 13 * 60 * 60 * 1000), null, "past the window, sign in again");
+  // at login must not stay authoritative for days.
+  assert.equal(await verifySession(cookie, now + 13 * 60 * 60 * 1000), null, "past the window, sign in again");
 });

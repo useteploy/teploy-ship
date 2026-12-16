@@ -87,7 +87,22 @@ export const UNTRUSTED_RULE =
  * strings that embed credentials.
  */
 export function secretEnvNames(env: NodeJS.ProcessEnv = process.env): string[] {
-  const secretish = /(^|_)(TOKEN|SECRET|SECRETS|KEY|KEYS|APIKEY|API_KEY|PASSWORD|PASSWD|CREDENTIAL|CREDENTIALS|AUTH)(_|$)/i;
+  // TOKENS/AUTHKEY and a PASSWORD anywhere in the name were the gaps the
+  // 2026-11-14 survey found: SHIP_GIT_TOKENS (plural) and PGPASSWORD (no
+  // separator) both reached a local executor's children.
+  const secretish = /(^|_)(TOKEN|TOKENS|SECRET|SECRETS|KEY|KEYS|APIKEY|API_KEY|AUTHKEY|PASSWD|CREDENTIAL|CREDENTIALS|AUTH|PRIVATE|DSN|COOKIE)(_|$)|PASSWORD/i;
   const connection = /^(NUCLEUS_URL|DATABASE_URL|REDIS_URL|POSTGRES_URL)$/;
-  return Object.keys(env).filter((name) => secretish.test(name) || connection.test(name));
+  // Outbound webhook URLs ARE the credential (a Slack incoming webhook, a
+  // notify endpoint with its token in the path).
+  const webhook = /(^|_)(WEBHOOK|NOTIFY)(_[A-Z]+)*_URL$/i;
+  return Object.keys(env).filter((name) => secretish.test(name) || connection.test(name) || webhook.test(name) || urlCarriesCredential(env[name]));
+}
+
+/**
+ * Whether a value is a URL with userinfo (`https://user:pass@host`), whatever
+ * its variable is called — `AI_GATEWAY_URL` or a proxy setting can carry one.
+ */
+export function urlCarriesCredential(value: string | undefined): boolean {
+  if (value === undefined || value === "") return false;
+  return /^[a-z][a-z0-9+.-]*:\/\/[^/\s@]+@/i.test(value.trim());
 }

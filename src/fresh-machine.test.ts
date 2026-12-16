@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
 import type { AgentExecutor } from "@neutron-build/agents";
@@ -26,6 +30,9 @@ function executor(answer: (command: string) => Partial<Exec>) {
   } as unknown as AgentExecutor;
   return { ex, commands };
 }
+
+// A worker-side clone (SHIP-02 tier 2) stages under here, never the real state dir.
+process.env.SHIP_GIT_STAGING_DIR ??= mkdtempSync(join(tmpdir(), "ship-fresh-staging-"));
 
 let seq = 0;
 function ev(type: string, name?: string, data?: unknown): WorkflowEvent {
@@ -95,12 +102,49 @@ test("F17: a failed clone's words reach the error (they were in stdout via 2>&1)
       ? { exitCode: 128, stdout: "Cloning into '.'...\nfatal: Authentication failed for 'http://forge.example:3000/tyler/fixture.git/'\n" }
       : {},
   );
-  const err = await setupRepo(ex, { ref, token: "tok-SECRET", runId: "run-x" }).then(
-    () => assert.fail("clone should fail"),
-    (e: Error) => e.message,
-  );
-  assert.match(err, /Authentication failed/);
-  assert.doesNotMatch(err, /tok-SECRET/);
+  // The fake answers the in-container clone, so this half pins the legacy path.
+  const outside = process.env.SHIP_GIT_OUTSIDE_SANDBOX;
+  process.env.SHIP_GIT_OUTSIDE_SANDBOX = "off";
+  try {
+    const err = await setupRepo(ex, { ref, token: "tok-SECRET", runId: "run-x" }).then(
+      () => assert.fail("clone should fail"),
+      (e: Error) => e.message,
+    );
+    assert.match(err, /Authentication failed/);
+    assert.doesNotMatch(err, /tok-SECRET/);
+  } finally {
+    if (outside === undefined) delete process.env.SHIP_GIT_OUTSIDE_SANDBOX;
+    else process.env.SHIP_GIT_OUTSIDE_SANDBOX = outside;
+  }
+});
+
+test("F17: on the worker-side clone too, the forge's words reach the error and the token does not", async () => {
+  // A forge that refuses every credential, the way a wrong SHIP_GIT_TOKEN is refused.
+  const forge = createServer((_req, res) => {
+    res.writeHead(401, { "www-authenticate": 'Basic realm="forge"' }).end();
+  });
+  await new Promise<void>((done) => forge.listen(0, "127.0.0.1", done));
+  const { port } = forge.address() as { port: number };
+  const outside = process.env.SHIP_GIT_OUTSIDE_SANDBOX;
+  delete process.env.SHIP_GIT_OUTSIDE_SANDBOX;
+  try {
+    const ref = parseRepoUrl(`http://127.0.0.1:${port}/tyler/fixture`);
+    const { ex, commands } = executor(() => ({}));
+    const err = await setupRepo(ex, { ref, token: "tok-SECRET", runId: "run-x" }).then(
+      () => assert.fail("clone should fail"),
+      (e: Error) => e.message,
+    );
+    // git answers a refused credential with a prompt it may not show; either
+    // wording is the "auth" family explain() names.
+    assert.match(err, /Authentication failed|could not read Username/);
+    assert.equal(diagnoseGitFailure(err)?.kind, "auth");
+    assert.doesNotMatch(err, /tok-SECRET/);
+    assert.ok(!commands.some((c) => c.includes("tok-SECRET")), "the token never reaches the workspace");
+  } finally {
+    forge.close();
+    if (outside === undefined) delete process.env.SHIP_GIT_OUTSIDE_SANDBOX;
+    else process.env.SHIP_GIT_OUTSIDE_SANDBOX = outside;
+  }
 });
 
 test("F17: explain names the cause family for egress, credential, missing repo and network failures", () => {

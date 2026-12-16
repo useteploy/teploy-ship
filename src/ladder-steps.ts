@@ -26,6 +26,7 @@ import { runTests, testTargetFromInput, type TestOutcome } from "./tests.js";
 import { detectEgressRefusal } from "./egress.js";
 import { firstSecretIn, withheldRecordingReason, type KnownSecret } from "./redact.js";
 import type { ArtifactBinding } from "./artifacts.js";
+import { readWorkspaceBytes } from "./bounded-read.js";
 import {
   ladderRungs,
   type FlowOutcome,
@@ -64,6 +65,10 @@ export const RECORDING_ON_RUN_PAGE = "recording on the run page";
 export const MAX_SHOTS = 8;
 /** The largest PNG a step attaches. Forgejo's default per-file cap is far above this; the pull request is not. */
 const MAX_SHOT_BYTES = 4 * 1024 * 1024;
+/** The visual step's full-page screenshots: every read is bounded (review 2026-12). */
+const SCREENSHOT_MAX_BYTES = 16 * 1024 * 1024;
+/** The flow's page text, checked for secrets before recordings are kept. */
+const FLOW_TEXT_MAX_BYTES = 4 * 1024 * 1024;
 
 async function attach(sink: AssetSink | undefined, name: string, bytes: Uint8Array, binding?: ArtifactBinding): Promise<string | undefined> {
   if (sink === undefined || bytes.byteLength > MAX_SHOT_BYTES) return undefined;
@@ -300,7 +305,7 @@ export async function visualIfDeclared(
         if (r.exitCode !== 0) return `screenshot of ${url} failed (exit ${r.exitCode}): ${tail(r.stderr || r.stdout, 300)}`;
         let png: Uint8Array;
         try {
-          png = await executor.getFile(file);
+          png = await readWorkspaceBytes(executor, file, SCREENSHOT_MAX_BYTES);
         } catch (error) {
           return `screenshot of ${url} was not readable: ${error instanceof Error ? error.message : String(error)}`;
         }
@@ -400,9 +405,9 @@ export async function flowIfPresent(
       for (const file of files) {
         let png: Uint8Array;
         try {
-          png = await executor.getFile(file);
+          png = await readWorkspaceBytes(executor, file, MAX_SHOT_BYTES);
         } catch {
-          continue;
+          continue; // unreadable, over the cap, or not a regular file
         }
         if (png.byteLength === 0) continue;
         const name = file.slice(file.lastIndexOf("/") + 1);
@@ -425,7 +430,7 @@ export async function flowIfPresent(
       if (videoFiles.length > 0) {
         let pageText = "";
         try {
-          pageText = new TextDecoder().decode(await executor.getFile(`${FLOW_OUT}/text.txt`));
+          pageText = new TextDecoder().decode(await readWorkspaceBytes(executor, `${FLOW_OUT}/text.txt`, FLOW_TEXT_MAX_BYTES));
         } catch {
           // No text file: nothing to match — the documented limit above.
         }
@@ -437,7 +442,7 @@ export async function flowIfPresent(
       if (videosWithheld === undefined) {
         for (const file of videoFiles) {
           try {
-            const bytes = await executor.getFile(file);
+            const bytes = await readWorkspaceBytes(executor, file, MAX_SHOT_BYTES);
             if (!bytes.byteLength || bytes.byteLength > MAX_SHOT_BYTES) continue;
             const name = file.slice(file.lastIndexOf("/") + 1);
             const kept = sink !== undefined ? await keepRecording(sink, `ship-${ctx.runId}-flow-${name}`, bytes, binding) : {};

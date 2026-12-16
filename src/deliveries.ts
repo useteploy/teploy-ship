@@ -35,9 +35,12 @@ export interface DeliveryLog {
 /** How long a delivery id is remembered. Far longer than any forge retries. */
 export const DELIVERY_TTL_S = 7 * 24 * 60 * 60;
 
+/** Day files the file ledger consults: enough to cover DELIVERY_TTL_S whatever the time of day. */
+const FILE_DAYS = Math.ceil(DELIVERY_TTL_S / 86_400) + 1;
+
 /**
- * File-backed: an append-only log per UTC day, with the current and previous
- * day consulted on read. Day bucketing is the expiry — old files simply stop
+ * File-backed: an append-only log per UTC day, with every day inside the TTL
+ * consulted on read. Day bucketing is the expiry — old files simply stop
  * being read (and can be deleted by anything that cleans the state dir).
  *
  * Best-effort across processes, like the other file stores: file mode is the
@@ -96,8 +99,12 @@ export class FileDeliveryLog implements DeliveryLog {
     try {
       const now = new Date();
       const today = now.toISOString().slice(0, 10);
-      const yesterday = new Date(now.getTime() - 86_400_000).toISOString().slice(0, 10);
-      if (await this.#seen(key, [today, yesterday])) return false;
+      // Every day file inside the TTL, not just today and yesterday: the
+      // receivers refuse a payload older than DELIVERY_TTL_S by its own
+      // timestamps, so the ledger must remember a claim at least that long or
+      // a replay on day three would be "new" here.
+      const days = Array.from({ length: FILE_DAYS }, (_, i) => new Date(now.getTime() - i * 86_400_000).toISOString().slice(0, 10));
+      if (await this.#seen(key, days)) return false;
       await mkdir(this.#dir, { recursive: true });
       await appendFile(this.#path(today), key + "\n");
       return true;

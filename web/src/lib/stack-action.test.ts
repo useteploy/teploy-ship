@@ -13,7 +13,10 @@ process.env.SHIP_STACKED_PRS = "on";
 
 const { action, loader } = await import("../routes/runs/[id].js");
 const { shipRuntime } = await import("./store.server.js");
-const { signSession, SESSION_COOKIE } = await import("./session.server.js");
+const { issueSession, SESSION_COOKIE } = await import("./session.server.js");
+/** One live session per principal shape, minted once: a session is a server-side record now, and its cookie names it. */
+const ADMIN_COOKIE = `${SESSION_COOKIE}=${await issueSession({ user: "admin", role: "admin" }, "sso")}`;
+const VIEWER_COOKIE = `${SESSION_COOKIE}=${await issueSession({ user: "viewer", role: "viewer" }, "sso")}`;
 
 /**
  * DS1 (SHIP_STACKED_PRS): the run page's stack action, through the real route
@@ -53,7 +56,7 @@ async function seedBase(runId: string, status: string, withoutPr = false): Promi
 function post(runId: string, fields: Record<string, string>, role: "admin" | "viewer" = "admin"): Request {
   return new Request(`http://ship.test/runs/${runId}`, {
     method: "POST",
-    headers: { cookie: `${SESSION_COOKIE}=${signSession({ user: role, role }, "sso")}` },
+    headers: { cookie: role === "admin" ? ADMIN_COOKIE : VIEWER_COOKIE },
     body: new URLSearchParams(fields),
   });
 }
@@ -96,9 +99,9 @@ test("the stack action enqueues a change on the base's recorded head and touches
   // off the recorded input — runId, pr, branch and the head it was cut at —
   // exactly the way the fork page reads forkedFrom. The base's own page
   // carries no such key.
-  const page = await loader({ params: { id: stackRunId }, request: new Request(`http://ship.test/runs/${stackRunId}`, { headers: { cookie: `${SESSION_COOKIE}=${signSession({ user: "admin", role: "admin" }, "sso")}` } }) });
+  const page = await loader({ params: { id: stackRunId }, request: new Request(`http://ship.test/runs/${stackRunId}`, { headers: { cookie: ADMIN_COOKIE } }) });
   assert.deepEqual(page.stackedOn, { runId: "run-sbase1", pr: 3, branch: "ship/run-sbase1", sha: SHA });
-  const basePage = await loader({ params: { id: "run-sbase1" }, request: new Request("http://ship.test/runs/run-sbase1", { headers: { cookie: `${SESSION_COOKIE}=${signSession({ user: "admin", role: "admin" }, "sso")}` } }) });
+  const basePage = await loader({ params: { id: "run-sbase1" }, request: new Request("http://ship.test/runs/run-sbase1", { headers: { cookie: ADMIN_COOKIE } }) });
   assert.equal(basePage.stackedOn, undefined, "a non-stacked run renders no lineage: the key sits undefined exactly like forkedFrom");
 });
 
