@@ -5,6 +5,15 @@ All notable changes to Teploy Ship are recorded here.
 ## [Unreleased]
 
 ### Security
+- **The staging lock can no longer have two holders.** The cross-process lock
+  on a worker-side git staging repository took over a crashed holder's
+  lockfile by renaming it aside and linking it back when it was the wrong
+  file; with three processes a lock created in between made the link-back
+  fail and two processes held the lock. The lock is now a directory of
+  generation files (`<staging>.locks/`), each created once with link(2) and
+  never removed or replaced while it can be the holder's; a takeover creates
+  the next generation. Pinned by a test that hammers it with real processes,
+  half of which die holding it.
 - Dashboard CSP: `script-src` drops `'unsafe-inline'` (audit S-9). Ship's
   inline scripts are admitted by hash and the framework's by a per-response
   nonce; any other inline script is now blocked by the browser.

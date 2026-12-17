@@ -14,16 +14,14 @@ import {
   GC_INTERVAL_MS,
   bundleMaxBytes,
   gitOutsideSandbox,
-  lockHolderGone,
-  lockHost,
   maintainStaging,
   outsideFetch,
   outsidePush,
   pullBounded,
   stagingRoot,
   sweepGitStaging,
-  takeOverStaleLock,
 } from "./git-outside.js";
+import { lockHost } from "./staging-lock.js";
 
 /**
  * SHIP-02 tier 2 mechanics: credentialed git on the worker, objects through
@@ -255,16 +253,18 @@ test("tier 2: staging creation and use hold a cross-process lock; concurrent fir
   assert.equal(new Set(shas.map((s) => s[0])).size, 1);
   const names = readdirSync(root);
   assert.deepEqual(names.filter((n) => n.startsWith(".new-")), [], "the temp clone was renamed into place, or removed");
-  assert.deepEqual(names.filter((n) => n.endsWith(".lock")), [], "every lock was released");
+  const dir = stagingFor(bare);
+  const generations = (): string[] => readdirSync(`${dir}.locks`).filter((n) => /^\d+$/.test(n));
+  const top = Math.max(...generations().map(Number));
+  assert.ok(readdirSync(`${dir}.locks`).includes(`${top}.free`), "every lock was released");
 
   // A lock held by a live process blocks; one whose holder is gone is taken over.
-  const dir = stagingFor(bare);
-  writeFileSync(`${dir}.lock`, `${lockHost()} ${process.ppid} held\n`);
+  writeFileSync(join(`${dir}.locks`, String(top + 1)), `${lockHost()} ${process.ppid} held\n`);
   let done = false;
   const blocked = outsideFetch(works[0]!, ref, "", [{ from: "refs/heads/main", to: "refs/remotes/origin/again" }]).then(() => (done = true));
   await new Promise((r) => setTimeout(r, 700));
   assert.equal(done, false, "a live holder's lock is respected");
-  writeFileSync(`${dir}.lock`, `${lockHost()} 999999999 gone\n`);
+  writeFileSync(join(`${dir}.locks`, String(top + 1)), `${lockHost()} 999999999 gone\n`);
   await blocked;
   assert.equal(done, true, "a dead holder's lock is taken over");
 });
@@ -299,36 +299,6 @@ test("tier 2: a refused push leaves no cached ref; old cached refs are dropped a
   // And it runs on its own only once per GC_INTERVAL_MS.
   assert.deepEqual(await maintainStaging(dir, stagingRoot(), later + 1000), []);
   assert.ok(GC_INTERVAL_MS <= CACHE_REF_TTL_MS);
-});
-
-test("tier 2: a holder's pid is judged only on its own host; another host's lock waits for the age rule", () => {
-  const here = lockHost();
-  assert.equal(lockHolderGone(`${here} 999999999 x`), true, "a dead pid here is gone");
-  assert.equal(lockHolderGone(`${here} ${process.ppid} x`), false, "a live pid here holds");
-  assert.equal(lockHolderGone(`other-box/boot 999999999 x`), false, "a pid from another host is never checked here");
-  assert.equal(lockHolderGone(`${here.split("/")[0]}/earlier-boot 999999999 x`, `${here.split("/")[0]}/this-boot`), false, "nor one from an earlier boot");
-  assert.equal(lockHolderGone("999999999 old-format"), false, "an unparseable holder is left to the age rule");
-});
-
-test("tier 2: a stale-lock takeover that would move someone else's fresh lock puts it back", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "outside-takeover-"));
-  const path = join(dir, "x.lock");
-  writeFileSync(path, "stale\n");
-  const judged = statSync(path).ino;
-  // Another waiter took the stale one over first and made its own. On ext4
-  // the fresh file often gets the stale one's inode number back, so the
-  // content (a unique token per lock) is what tells them apart.
-  rmSync(path);
-  writeFileSync(path, "fresh holder\n");
-  assert.equal(await takeOverStaleLock(path, judged, "stale\n"), false);
-  assert.equal(readFileSync(path, "utf8"), "fresh holder\n", "the live lock is back in place");
-  assert.deepEqual(readdirSync(dir), ["x.lock"], "nothing left aside");
-  // Same inode, different content (what ext4 inode reuse looks like): still put back.
-  assert.equal(await takeOverStaleLock(path, statSync(path).ino, "stale\n"), false);
-  assert.equal(readFileSync(path, "utf8"), "fresh holder\n");
-  // The lock actually judged is taken over.
-  assert.equal(await takeOverStaleLock(path, statSync(path).ino, "fresh holder\n"), true);
-  assert.deepEqual(readdirSync(dir), []);
 });
 
 test("tier 2: a push marks the tips it hands the workspace as used, so maintenance mid-push keeps them", async () => {
@@ -390,7 +360,12 @@ test("tier 2: the sweep removes staging repositories unused for a week and keeps
   assert.ok(dirs.length >= 1);
   const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
   await utimes(join(root, dirs[0]!), old, old);
+  // A pre-generation lockfile a crash left behind is litter once it is old; the lock directories stay.
+  const legacy = join(root, `${dirs[0]!}.lock`);
+  writeFileSync(legacy, "old-host/boot 1 x\n");
+  await utimes(legacy, old, old);
   const removed = await sweepGitStaging();
-  assert.deepEqual(removed, [join(root, dirs[0]!)]);
+  assert.deepEqual(removed.sort(), [join(root, dirs[0]!), legacy].sort());
   assert.ok(readdirSync(root).filter((n) => /^[0-9a-f]{32}$/.test(n)).length === dirs.length - 1);
+  assert.ok(existsSync(join(root, `${dirs[0]!}.locks`)), "a lock directory is never swept: empty, it reads as unheld");
 });

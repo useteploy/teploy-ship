@@ -40,7 +40,7 @@
  * branch. `transfer.fsckObjects` is on for those fetches.
  *
  * STAGING HYGIENE. One operation at a time per staging repository, across
- * processes too (an O_EXCL lockfile beside it); a new staging repository is
+ * processes too (staging-lock.ts: generation files beside it); a new staging repository is
  * cloned into a temp dir and renamed into place. Cached refs a failed push
  * left are dropped at once, every cached ref is dropped after
  * CACHE_REF_TTL_MS, and `git gc --prune=now` runs at most once per
@@ -51,15 +51,15 @@
  */
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { link, lstat, mkdir, open, readFile, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
-import { hostname } from "node:os";
+import { existsSync } from "node:fs";
+import { mkdir, readFile, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 
 import type { AgentExecutor } from "@neutron-build/agents";
 
 import { BoundedReadError, pullWorkspaceFile } from "./bounded-read.js";
 import { gitCredential, type RepoRef } from "./git.js";
+import { LOCK_STALE_MS, acquireStagingLock } from "./staging-lock.js";
 import { hardenedGitScript, shellQuote } from "./git-hardened.js";
 import { stateDir } from "./run-store.js";
 
@@ -166,109 +166,6 @@ function failed(what: string, result: Run): Error {
 
 const locks = new Map<string, Promise<unknown>>();
 
-/** A lock older than this is a crashed holder's, whatever its pid says (every staging step has a 300 s timeout). */
-const LOCK_STALE_MS = 30 * 60 * 1000;
-
-function alive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
-/**
- * This machine, as a lock holder names it: hostname plus, where Linux has
- * one, the boot id — a pid is only meaningful on the host (and boot) that
- * issued it, so liveness is judged only for a holder from here.
- */
-export function lockHost(): string {
-  let boot = "";
-  try {
-    boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
-  } catch {
-    // not Linux: the hostname alone
-  }
-  return `${hostname()}/${boot}`.replace(/\s+/g, "_");
-}
-
-/**
- * Whether the lock content `held` (written `<host> <pid> <uuid>`) belongs to
- * a holder that is gone. A holder from another host (or an earlier boot) is
- * never judged by pid: only the age rule applies to it.
- */
-export function lockHolderGone(held: string, here = lockHost()): boolean {
-  const [host, pidText] = held.trim().split(" ");
-  if (host === undefined || pidText === undefined || host !== here) return false;
-  const pid = Number(pidText);
-  return pid !== process.pid && !alive(pid);
-}
-
-/**
- * Take over the stale lock at `path` that was judged stale while it had
- * inode `judgedIno` and content `judgedContent`. The rename aside is atomic,
- * but between judging and renaming another waiter may already have taken the
- * stale lock over and made a fresh one: if what was moved is not the file
- * judged, it is put back (a hard link restores the same file) and the caller
- * retries. The inode alone is not enough: ext4 commonly hands a just-freed
- * inode number to the next file created, so the fresh lock can carry the
- * stale one's inode. Every lock's content ends in a unique token, so the
- * content must match too (when it was read at all).
- * Returns whether the stale lock was removed.
- */
-export async function takeOverStaleLock(path: string, judgedIno: number, judgedContent = ""): Promise<boolean> {
-  const aside = `${path}.stale-${randomUUID()}`;
-  if (!(await rename(path, aside).then(() => true, () => false))) return false;
-  const moved = await lstat(aside).catch(() => undefined);
-  const movedContent = judgedContent === "" ? "" : await readFile(aside, "utf8").catch(() => "");
-  if (moved !== undefined && (moved.ino !== judgedIno || movedContent !== judgedContent)) {
-    // Someone's live lock: put it back. If yet another lock appeared in the
-    // meantime (EEXIST), that one holds; this one's holder will find its
-    // token gone at unlock and remove nothing.
-    await link(aside, path).catch(() => undefined);
-    await rm(aside, { force: true });
-    return false;
-  }
-  await rm(aside, { force: true });
-  return true;
-}
-
-/**
- * The cross-process half of withLock: `<dir>.lock`, created O_EXCL, holding
- * `<host> <pid> <uuid>`. A lock whose holder (on this host) is gone, or that
- * is older than LOCK_STALE_MS, is taken over — checking that the file moved
- * aside is the very one judged stale.
- */
-async function fileLock(dir: string): Promise<() => Promise<void>> {
-  const path = `${dir}.lock`;
-  const token = `${lockHost()} ${process.pid} ${randomUUID()}\n`;
-  for (let attempt = 0; ; attempt++) {
-    try {
-      const handle = await open(path, "wx", 0o600);
-      await handle.writeFile(token);
-      await handle.close();
-      return async () => {
-        // Only our own lock: a takeover after we were judged stale is not ours to remove.
-        if ((await readFile(path, "utf8").catch(() => "")) === token) await rm(path, { force: true });
-      };
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-    }
-    const info = await lstat(path).catch(() => undefined);
-    if (info === undefined) continue;
-    const held = await readFile(path, "utf8").catch(() => "");
-    // Read after the lstat: if the file was replaced in between, the inode check below catches it.
-    const stale = Date.now() - info.mtimeMs > LOCK_STALE_MS || (held !== "" && lockHolderGone(held));
-    if (stale) {
-      await takeOverStaleLock(path, info.ino, held);
-      continue;
-    }
-    await new Promise((r) => setTimeout(r, Math.min(50 * 2 ** Math.min(attempt, 5), 1000)));
-  }
-}
-
 /** One operation at a time per staging repository — in this process and across processes: shallow and ref updates must not interleave. */
 async function withLock<T>(key: string, work: () => Promise<T>): Promise<T> {
   const previous = locks.get(key) ?? Promise.resolve();
@@ -279,7 +176,7 @@ async function withLock<T>(key: string, work: () => Promise<T>): Promise<T> {
   await previous;
   try {
     await mkdir(dirname(key), { recursive: true, mode: 0o700 });
-    const unlock = await fileLock(key);
+    const unlock = await acquireStagingLock(key);
     try {
       return await work();
     } finally {
@@ -416,6 +313,15 @@ export async function sweepGitStaging(olderThanMs = 7 * 24 * 60 * 60 * 1000, now
         // A crashed clone's temp dir or a crashed push's bundle: an hour is past any live one.
         if (now - (await stat(dir)).mtimeMs >= 60 * 60 * 1000) {
           await rm(dir, { recursive: true, force: true });
+          removed.push(dir);
+        }
+        continue;
+      }
+      if (/^[0-9a-f]{32}\.lock$/.test(name)) {
+        // The pre-2026-12-17 lockfile (staging-lock.ts replaced it): nothing
+        // reads it any more, so one a crash left behind is only litter.
+        if (now - (await stat(dir)).mtimeMs >= LOCK_STALE_MS) {
+          await rm(dir, { force: true });
           removed.push(dir);
         }
         continue;
