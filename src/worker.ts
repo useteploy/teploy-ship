@@ -2324,6 +2324,19 @@ export function startWorker(options: WorkerOptions): {
       .catch((error) => log(`[worker] preview sweep: ${error instanceof Error ? error.message : String(error)}`));
   }
 
+  // Audit 2026-12 S-11: harness credentials sealed before HKDF + row-id AAD
+  // are re-sealed in the new format once; reads open both meanwhile, and a
+  // row that cannot be opened (a rotated SHIP_CONFIG_KEY) is left as it is.
+  if (options.runtime.harnessCredentials !== undefined) {
+    void options.runtime.harnessCredentials
+      .resealLegacy()
+      .then((r) => {
+        if (r.resealed > 0) log(`[worker] harness credentials: re-sealed ${r.resealed} stored credential(s) in the current format`);
+        if (r.failed > 0) log(`[worker] harness credentials: ${r.failed} stored credential(s) could not be opened to re-seal (SHIP_CONFIG_KEY rotated?) — store them again`);
+      })
+      .catch((error) => log(`[worker] harness credentials re-seal: ${error instanceof Error ? error.message : String(error)}`));
+  }
+
   // SHIP-02 tier 2: the worker-side git staging repositories (git-outside.ts)
   // are a cache; one unused for a week is removed and re-created on next use.
   if (gitOutsideSandbox()) {

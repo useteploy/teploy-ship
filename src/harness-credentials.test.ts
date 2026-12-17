@@ -17,7 +17,7 @@ import { FileHarnessCredentials, MemoryHarnessCredentials, NucleusHarnessCredent
 import type { HarnessCredentialRef } from "./harness-credentials.js";
 import { enqueueRun } from "./runtime.js";
 import type { ShipRuntime } from "./runtime.js";
-import { MemoryRuntimeConfig } from "./runtime-config.js";
+import { MemoryRuntimeConfig, seal, sealBound } from "./runtime-config.js";
 import { threadWarmStore } from "./thread-warm.js";
 import { stepFingerprint } from "./step-fingerprint.js";
 import { checkDestinationHost } from "./model-routing.js";
@@ -194,12 +194,13 @@ test("store: set/presence/resolve roundtrip, versions never reused, sealed at re
   // Sealed at rest: the state file carries ciphertext, never the value.
   const raw = await readFile(join(dir, "harness-credentials.json"), "utf8");
   assert.ok(!raw.includes("sk-ant-STORED"), "no value in the state file");
-  assert.ok(raw.includes("enc:v1:"), "the row is sealed");
+  assert.ok(raw.includes("enc:v2:"), "the row is sealed, in the HKDF + AAD format (S-11)");
+  assert.ok(!raw.includes("enc:v1:"), "never in the legacy format");
   await store.clear({ project: "tyler/repo", profile: "claude-code", envName: "ANTHROPIC_API_KEY" });
   assert.deepEqual(await store.presence("tyler/repo"), []);
   assert.equal(await store.resolve("tyler/repo", "claude-code", "ANTHROPIC_API_KEY"), undefined);
   const afterClear = await readFile(join(dir, "harness-credentials.json"), "utf8");
-  assert.ok(!afterClear.includes("enc:v1:"), "clear leaves no ciphertext behind");
+  assert.ok(!afterClear.includes("enc:v"), "clear leaves no ciphertext behind");
   assert.ok(!afterClear.includes("sk-ant-STORED"), "and no value either");
   // S4: the clear leaves a TOMBSTONE, so the next store cannot restart the
   // version count at 1 — a version an earlier run's input still names must
@@ -270,6 +271,103 @@ test("store: S4 — a Nucleus set claims its version slot through kv.setNX, and 
   assert.deepEqual(await store.presence("tyler/repo"), []);
   const third = await store.set({ project: "tyler/repo", profile: "codex", envName: "CODEX_API_KEY", value: "sk-cx-four", actor: "t" });
   assert.equal(third.version, 3, "the Nucleus tombstone keeps the version floor too");
+});
+
+type FileRows = Record<string, { value?: string; version: number; who?: { project: string; profile: string; envName: string } }>;
+
+test("store: S-11 — a value is sealed with a per-value HKDF salt and bound to its row; moved to another row it does not open", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ship-h2-aad-"));
+  const store = new FileHarnessCredentials(dir, SEAL_ENV);
+  await store.set({ project: "acme/repo", profile: "codex", envName: "CODEX_API_KEY", value: "sk-cx-REPO", actor: "t" });
+  await store.set({ project: "acme/other", profile: "codex", envName: "CODEX_API_KEY", value: "sk-cx-OTHER", actor: "t" });
+  await store.set({ project: "acme/other", profile: "codex", envName: "CODEX_API_KEY", value: "sk-cx-OTHER-2", actor: "t" });
+  const path = join(dir, "harness-credentials.json");
+  const rows = JSON.parse(await readFile(path, "utf8")) as FileRows;
+  const keyOf = (project: string): string => Object.keys(rows).find((k) => rows[k]!.who!.project === project)!;
+  const repo = rows[keyOf("acme/repo")]!;
+  const parts = repo.value!.slice("enc:v2:".length).split(".");
+  assert.equal(parts.length, 4, "salt.iv.tag.body");
+  assert.equal(Buffer.from(parts[0]!, "base64url").length, 16, "a 16-byte salt per value");
+  assert.notEqual(sealBound("same", "row", SEAL_ENV), sealBound("same", "row", SEAL_ENV), "fresh salt and IV per seal");
+
+  // Copy acme/repo's ciphertext onto acme/other's row: under v1 that opened
+  // and delivered the wrong project's key; under v2 the AAD refuses it.
+  const other = rows[keyOf("acme/other")]!;
+  await writeFile(path, JSON.stringify({ ...rows, [keyOf("acme/other")]: { ...other, value: repo.value } }));
+  await assert.rejects(store.resolve("acme/other", "codex", "CODEX_API_KEY"), /could not be opened/);
+  // Roll a row back to an older version's ciphertext: the version is in the AAD too.
+  await writeFile(path, JSON.stringify({ ...rows, [keyOf("acme/repo")]: { ...repo, version: 7 } }));
+  await assert.rejects(store.resolve("acme/repo", "codex", "CODEX_API_KEY"), /could not be opened/);
+  await writeFile(path, JSON.stringify(rows));
+  assert.deepEqual(await store.resolve("acme/repo", "codex", "CODEX_API_KEY"), { value: "sk-cx-REPO", version: 1 });
+});
+
+test("store: S-11 read-both — a legacy v1 row still opens, and resealLegacy moves it to v2 once", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ship-h2-legacy-"));
+  const store = new FileHarnessCredentials(dir, SEAL_ENV);
+  await store.set({ project: "acme/repo", profile: "claude-code", envName: "ANTHROPIC_API_KEY", value: "sk-ant-LEGACY", actor: "t" });
+  await store.set({ project: "acme/repo", profile: "codex", envName: "CODEX_API_KEY", value: "sk-cx-CURRENT", actor: "t" });
+  await store.clear({ project: "acme/repo", profile: "codex", envName: "CODEX_API_KEY" });
+  const path = join(dir, "harness-credentials.json");
+  const rows = JSON.parse(await readFile(path, "utf8")) as FileRows;
+  // What a pre-S-11 build wrote: SHA-256 key, no AAD.
+  for (const row of Object.values(rows)) if (row.value !== undefined) row.value = seal("sk-ant-LEGACY", SEAL_ENV);
+  await writeFile(path, JSON.stringify(rows));
+  assert.ok((await readFile(path, "utf8")).includes("enc:v1:"));
+  assert.deepEqual(await store.resolve("acme/repo", "claude-code", "ANTHROPIC_API_KEY"), { value: "sk-ant-LEGACY", version: 1 }, "v1 opens");
+
+  // A worker whose key was rotated cannot open it: reported, left untouched.
+  assert.deepEqual(await new FileHarnessCredentials(dir, { SHIP_CONFIG_KEY: "rotated" }).resealLegacy(), { resealed: 0, failed: 1 });
+  assert.ok((await readFile(path, "utf8")).includes("enc:v1:"));
+  // No key at all: nothing to do, nothing touched.
+  assert.deepEqual(await new FileHarnessCredentials(dir, {}).resealLegacy(), { resealed: 0, failed: 0 });
+
+  assert.deepEqual(await store.resealLegacy(), { resealed: 1, failed: 0 }, "the tombstone has no value to re-seal");
+  const after = await readFile(path, "utf8");
+  assert.ok(!after.includes("enc:v1:") && after.includes("enc:v2:"), "re-sealed in the current format");
+  assert.deepEqual(await store.resolve("acme/repo", "claude-code", "ANTHROPIC_API_KEY"), { value: "sk-ant-LEGACY", version: 1 }, "same value, same version");
+  assert.deepEqual(await store.resealLegacy(), { resealed: 0, failed: 0 }, "idempotent");
+});
+
+test("store: S-11 — the Nucleus re-seal is a compare-and-set on the doc it read", async () => {
+  const rows = new Map<string, string>();
+  const updates: Array<{ sql: string; params: unknown[] }> = [];
+  const db = {
+    query: async (sql: string, params: unknown[] = []) => {
+      if (sql.startsWith("CREATE TABLE")) return [];
+      if (sql.startsWith("SELECT binding, doc")) return [...rows.entries()].map(([binding, doc]) => ({ binding, doc }));
+      if (sql.startsWith("SELECT doc FROM")) {
+        if (params.length === 0) return [...rows.values()].map((doc) => ({ doc }));
+        const hit = rows.get(String(params[0]));
+        return hit === undefined ? [] : [{ doc: hit }];
+      }
+      if (sql.startsWith("SELECT binding FROM")) return rows.has(String(params[0])) ? [{ binding: String(params[0]) }] : [];
+      if (sql.startsWith("UPDATE")) {
+        updates.push({ sql, params });
+        const key = String(params[1]);
+        if (rows.has(key) && (params[2] === undefined || rows.get(key) === params[2])) rows.set(key, String(params[0]));
+        return [];
+      }
+      if (sql.startsWith("INSERT")) {
+        rows.set(String(params[0]), String(params[1]));
+        return [];
+      }
+      throw new Error(`unexpected query: ${sql}`);
+    },
+    kv: { setNX: async () => true },
+  } as unknown as import("./nucleus-pgwire.js").NucleusPgwire;
+  const store = new NucleusHarnessCredentials(db, SEAL_ENV);
+  await store.set({ project: "acme/repo", profile: "codex", envName: "CODEX_API_KEY", value: "sk-cx-N", actor: "t" });
+  const [key, doc] = [...rows.entries()][0]!;
+  const legacy = JSON.stringify({ ...JSON.parse(doc), value: seal("sk-cx-N", SEAL_ENV) });
+  rows.set(key, legacy);
+  assert.deepEqual(await store.resolve("acme/repo", "codex", "CODEX_API_KEY"), { value: "sk-cx-N", version: 1 });
+  assert.deepEqual(await store.resealLegacy(), { resealed: 1, failed: 0 });
+  const cas = updates.at(-1)!;
+  assert.match(cas.sql, /WHERE binding = \$2 AND doc = \$3/);
+  assert.equal(cas.params[2], legacy, "only the doc it read is replaced");
+  assert.ok(rows.get(key)!.includes("enc:v2:"));
+  assert.deepEqual(await store.resolve("acme/repo", "codex", "CODEX_API_KEY"), { value: "sk-cx-N", version: 1 });
 });
 
 test("store: a binding shape the delivery path could not act on refuses the write", async () => {

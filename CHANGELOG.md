@@ -14,6 +14,13 @@ All notable changes to Teploy Ship are recorded here.
   never removed or replaced while it can be the holder's; a takeover creates
   the next generation. Pinned by a test that hammers it with real processes,
   half of which die holding it.
+- **Sealed harness credentials are bound to their row (S-11).** A stored
+  harness credential is now sealed with a key derived by HKDF-SHA256 from
+  `SHIP_CONFIG_KEY` with a random salt per value, and the row's id (binding
+  and version) as AES-GCM additional data, so a ciphertext copied onto another
+  project's binding or rolled back to an older version no longer opens.
+  Rows sealed the old way still open, and the worker re-seals them once at
+  start; a row it cannot open (a rotated key) is reported and left alone.
 - Dashboard CSP: `script-src` drops `'unsafe-inline'` (audit S-9). Ship's
   inline scripts are admitted by hash and the framework's by a per-response
   nonce; any other inline script is now blocked by the browser.

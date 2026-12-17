@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
 
 import { readJsonFile, updateJsonFile } from "./file-store.js";
@@ -181,6 +181,61 @@ export function unseal(stored: string, env: NodeJS.ProcessEnv = process.env): st
     return Buffer.concat([decipher.update(Buffer.from(rawBody, "base64url")), decipher.final()]).toString("utf8");
   } catch {
     throw new Error("runtime config value could not be opened — SHIP_CONFIG_KEY was rotated; re-run the connect");
+  }
+}
+
+const SEAL_V2_PREFIX = "enc:v2:";
+const SEAL_V2_INFO = "teploy-ship sealed value v2";
+
+/**
+ * Sealing v2 (audit 2026-12, S-11), for values bound to a record: the key is
+ * HKDF-SHA256 of SHIP_CONFIG_KEY with a random 16-byte salt per value (v1
+ * used a bare SHA-256 of the secret), and `aad` — the id of the row the value
+ * belongs to — is authenticated with it, so a sealed value copied onto
+ * another row (another project's binding, an older version of the same one)
+ * no longer opens there. `enc:v2:<salt>.<iv>.<tag>.<body>`, base64url.
+ *
+ * Without SHIP_CONFIG_KEY this returns the value unchanged, as seal() does;
+ * a caller for which plaintext is not acceptable checks sealingStatus first.
+ */
+export function sealBound(value: string, aad: string, env: NodeJS.ProcessEnv = process.env): string {
+  const secret = (env.SHIP_CONFIG_KEY ?? "").trim();
+  if (secret === "") return value;
+  const salt = randomBytes(16);
+  const key = Buffer.from(hkdfSync("sha256", secret, salt, SEAL_V2_INFO, 32));
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  cipher.setAAD(Buffer.from(aad, "utf8"));
+  const body = Buffer.concat([cipher.update(value, "utf8"), cipher.final()]);
+  return `${SEAL_V2_PREFIX}${[salt, iv, cipher.getAuthTag(), body].map((b) => b.toString("base64url")).join(".")}`;
+}
+
+/** Which sealing a stored value carries: v2 (sealBound), v1 (seal), or none. */
+export function sealFormat(stored: string): "v2" | "v1" | "plain" {
+  return stored.startsWith(SEAL_V2_PREFIX) ? "v2" : stored.startsWith(SEAL_PREFIX) ? "v1" : "plain";
+}
+
+/**
+ * Reverse of sealBound, and of the legacy seal(): a v1 value (written before
+ * S-11) still opens — read-both, so an upgrade strands nothing — and the
+ * caller re-seals it as v2 (harness-credentials.ts migrates at worker start).
+ * A v2 value opens only with the same `aad` it was sealed with.
+ */
+export function unsealBound(stored: string, aad: string, env: NodeJS.ProcessEnv = process.env): string {
+  if (!stored.startsWith(SEAL_V2_PREFIX)) return unseal(stored, env);
+  const secret = (env.SHIP_CONFIG_KEY ?? "").trim();
+  if (secret === "") throw new Error("a sealed value is stored but SHIP_CONFIG_KEY is not set");
+  const parts = stored.slice(SEAL_V2_PREFIX.length).split(".");
+  if (parts.length !== 4) throw new Error("a malformed sealed value is stored");
+  const [salt, iv, tag, body] = parts.map((p) => Buffer.from(p, "base64url")) as [Buffer, Buffer, Buffer, Buffer];
+  const key = Buffer.from(hkdfSync("sha256", secret, salt, SEAL_V2_INFO, 32));
+  const decipher = createDecipheriv("aes-256-gcm", key, iv);
+  decipher.setAAD(Buffer.from(aad, "utf8"));
+  decipher.setAuthTag(tag);
+  try {
+    return Buffer.concat([decipher.update(body), decipher.final()]).toString("utf8");
+  } catch {
+    throw new Error("a sealed value could not be opened — SHIP_CONFIG_KEY was rotated, or the value was moved from the record it was sealed for");
   }
 }
 
