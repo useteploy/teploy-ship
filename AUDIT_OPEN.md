@@ -216,7 +216,7 @@ depth: a fine-grained single-repository token and a protected default branch.
 | S-12 | Dashboard traffic over tailnet HTTP. | `tailscale serve` — documented in DEPLOY.md, "Dashboard exposure"; an operator step, not code. |
 | Audit SHIP-K (5) | "Run logs are served unredacted" — not reproduced: the status, content and live views scrub (`web/src/lib/run-read.test.ts`, `run-access.test.ts`). | Ask the auditor which surface was seen. If it is the admin-only artifact download, that is by design and should be said in the docs. |
 | `src/join.ts` preflight | The forge check iterates `SHIP_REPO_ALLOWLIST` origins only, so a deployment that names its forges through `SHIP_GIT_TOKENS` (or `SHIP_GIT_TOKEN_ORIGIN`, which since the review no longer joins the allowlist) is told "no forge to check". | Derive the origins from `forgeOrigins` (worker.ts) instead of the raw variable. |
-| teploy-sandbox daemon | `AUDIT_WRITE` is kept for non-root runs only so sudo stays quiet (`internal/run/runtime.go`), and the integration test asserts the run user can `sudo`. | With no sudo in Ship's images, drop the capability and the assertion in the daemon repo. |
+| teploy-sandbox daemon | **Closed (2026-12-17, teploy-sandbox PR #32).** Non-root runs now drop `AUDIT_WRITE` and get `no-new-privileges` like root runs; the integration test asserts the run user cannot escalate instead of asserting `sudo`. Takes effect when the daemon is next released and deployed. | — |
 
 **Deploy-time steps for the live instance** are in DEPLOY.md ("Rotating the
 master credential", "Dashboard exposure"); the short form: set `bind:` before
