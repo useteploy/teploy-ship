@@ -1,3 +1,4 @@
+import { NOW_TICK } from "../../lib/inline-scripts.js";
 import { nextRequestId } from "../../views/task-composer.js";
 import { taskStatus, taskTitle } from "../../lib/task-status.js";
 import { JOURNEYS, parseJourney, journeyOptions } from "teploy-ship/journeys";
@@ -431,17 +432,6 @@ function nowLine(live: { phase: string; turn?: number; detail?: string }): strin
       return `${live.phase} ${detail}`.trim();
   }
 }
-
-// Elapsed counters for the Now card: "for 1m20s" since the phase started and
-// the run's total elapsed. Client-side so the loader data — which the live
-// reload diffs — does not change every second.
-const NOW_TICK = `(function(){
-  var el=document.getElementById('now'), out=document.getElementById('now-elapsed'); if(!el||!out) return;
-  var since=Date.parse(el.getAttribute('data-updated-at')||''), from=Date.parse(el.getAttribute('data-created-at')||'');
-  function fmt(ms){ var s=Math.max(0,Math.floor(ms/1000)); var m=Math.floor(s/60), h=Math.floor(m/60); return h>0 ? h+'h '+(m%60)+'m' : m>0 ? m+'m '+(s%60)+'s' : s+'s'; }
-  function tick(){ var now=Date.now(); var a=isNaN(since)?'':'for '+fmt(now-since); var b=isNaN(from)?'':'run elapsed '+fmt(now-from); out.textContent=[a,b].filter(Boolean).join(' · '); }
-  tick(); var t=setInterval(tick,1000); if(t.unref) t.unref();
-})();`;
 
 /** Severity -> the palette variable already used elsewhere in the dashboard. */
 const SEVERITY_COLOR: Record<string, string> = { high: "var(--red)", med: "var(--yellow)", low: "var(--fg-dim, inherit)" };

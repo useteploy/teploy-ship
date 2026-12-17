@@ -83,7 +83,7 @@ test("dashboard CSP: frames exactly the configured preview base, nothing without
   assert.equal(narrow.get("frame-src"), "http://*.100.101.102.103.sslip.io", "one origin pattern, never a scheme-wide wildcard");
   assert.equal(narrow.get("frame-ancestors"), "'none'");
   assert.equal(narrow.get("default-src"), "'self'");
-  assert.equal(narrow.get("script-src"), "'self' 'unsafe-inline'", "framing must not widen script sources");
+  assert.equal(narrow.get("script-src"), "'self'", "framing must not widen script sources");
   assert.equal(narrow.get("connect-src"), "'self'");
   const none = directives(dashboardCsp(undefined));
   assert.equal(none.has("frame-src"), false, "unconfigured: default-src 'self' blocks every foreign frame, as before");

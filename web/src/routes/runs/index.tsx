@@ -1,3 +1,4 @@
+import { LIVE_RUNS } from "../../lib/inline-scripts.js";
 import { RUN_FILTERS, runCategory, filterRuns } from "../../lib/run-filter.js";
 import type { RunMeta } from "teploy-ship/runtime";
 
@@ -101,7 +102,7 @@ export default function RunsList({ data }: { data: RunsData | ReviewsData }) {
         </table>
         </div>
       )}
-      <script dangerouslySetInnerHTML={{ __html: `__shipLive("route:runs/index.tsx");` }} />
+      <script dangerouslySetInnerHTML={{ __html: LIVE_RUNS }} />
     </>
   );
 }

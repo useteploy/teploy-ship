@@ -10,7 +10,7 @@
     "openid-client": "6.8.4",
     "preact": "10.25.4",
     "teploy-ship": "file:..",
-    "vite": "8.3.4"
+    "vite": "8.4.4"
   },
   "overrides": {
     "nanoid@<4": ">=3.3.18",

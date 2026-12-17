@@ -13,7 +13,10 @@ for attempt in $(seq 1 45); do
   if curl --fail --silent --max-time 2 "http://$port/login" >/dev/null; then
     curl --fail --silent --max-time 15 \
       -H 'Authorization: Bearer synthetic-image-check' "http://$port/setup" >/dev/null
-    echo 'Image passed: login and authenticated setup respond through the published port.'
+    # S-9: the served CSP admits every inline script it rendered, by nonce or
+    # hash, and never by 'unsafe-inline'.
+    SHIP_WEB_TOKEN=synthetic-image-check node "$(dirname "$0")/check-csp.mjs" "http://$port" /login / /runs /fleet /setup
+    echo 'Image passed: login and authenticated pages respond through the published port under a nonce/hash CSP.'
     exit 0
   fi
   sleep 1
