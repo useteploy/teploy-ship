@@ -4,6 +4,11 @@ All notable changes to Teploy Ship are recorded here.
 
 ## [Unreleased]
 
+### Security
+- Dashboard CSP: `script-src` drops `'unsafe-inline'` (audit S-9). Ship's
+  inline scripts are admitted by hash and the framework's by a per-response
+  nonce; any other inline script is now blocked by the browser.
+
 ## [0.7.0] - 2026-12-16
 
 December 2026 security audit release.

@@ -1,3 +1,4 @@
+import { LIVE_INBOX } from "../lib/inline-scripts.js";
 import { submissionIdentity } from "../lib/submission.server.js";
 import { attentionRows } from "../lib/attention.server.js";
 import { AttentionTable } from "../views/attention-table.js";
@@ -227,8 +228,6 @@ export async function action({ request }: { request: Request }): Promise<Respons
 
 // Live updates via the shared SSE helper (see _layout __shipLive): the server
 // pushes on any state change and this re-checks the inbox's own loader data.
-const POLL = `__shipLive("route:index.tsx");`;
-
 export default function Inbox({ data }: { data: InboxData }) {
   const noProjects = data.projects.length === 0;
   return (
@@ -307,7 +306,7 @@ export default function Inbox({ data }: { data: InboxData }) {
       )}
 
       {data.recentRequests.length > 0 && <section><h2 class="section">Recent requests</h2>{data.recentRequests.map(t => <article class="card" key={t.taskId}><b>{t.title}</b><p class="meta">{t.state === "launched" ? "Approved for launch" : "Dismissed"} · {t.requestedBy}</p>{t.runVisible && t.runId && <a href={`/runs/${t.runId}`}>Follow the task and its result →</a>}</article>)}</section>}
-      <script dangerouslySetInnerHTML={{ __html: POLL }} />
+      <script dangerouslySetInnerHTML={{ __html: LIVE_INBOX }} />
     </>
   );
 }

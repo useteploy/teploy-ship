@@ -1,3 +1,4 @@
+import { LIVE_FLEET } from "../lib/inline-scripts.js";
 import type { WorkerInfo } from "teploy-ship/runtime";
 import { computeHealth, type StuckRun } from "teploy-ship/selfwatch";
 
@@ -97,8 +98,6 @@ function ago(ms: number): string {
   if (m < 60) return `${m}m ago`;
   return `${Math.round(m / 60)}h ago`;
 }
-
-const POLL = `__shipLive("route:fleet.tsx");`;
 
 export default function Fleet({ data }: { data: FleetData | SpendData }) {
   if (data.view === "spend") return <Spend data={data} />;
@@ -212,7 +211,7 @@ export default function Fleet({ data }: { data: FleetData | SpendData }) {
       {data.stalledError !== undefined && (
         <p class="meta">Stalled-run detection unavailable right now: {data.stalledError}</p>
       )}
-      <script dangerouslySetInnerHTML={{ __html: POLL }} />
+      <script dangerouslySetInnerHTML={{ __html: LIVE_FLEET }} />
     </>
   );
 }
