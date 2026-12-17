@@ -355,3 +355,55 @@ export function credentialFor(ref: RepoRef, config: RepoPolicyConfig): string {
   if (bound === ref.base.toLowerCase()) return config.gitToken;
   return "";
 }
+
+/**
+ * The origins Ship would send a git credential to: every allowlist entry, plus
+ * every origin with a token configured. Those are exactly the forges a run can
+ * clone from, so they are exactly the ones worth asking about.
+ */
+export function forgeOrigins(policy?: RepoPolicyConfig): string[] {
+  const out = new Set<string>();
+  const add = (value: string | undefined): void => {
+    if (value === undefined || value === "") return;
+    try {
+      out.add(new URL(value).origin);
+    } catch {
+      // Allowlist entries may be origin+owner ("http://host:1234/tyler"); the
+      // URL parse above already handles those. Anything else is not an origin.
+    }
+  };
+  // effectiveAllowlist folds SHIP_REPO_ALLOWLIST together with every project
+  // record's clone URL, which is exactly the set a run can be pointed at.
+  for (const entry of effectiveAllowlist(policy ?? {})) add(entry.origin);
+  for (const origin of Object.keys(parseOriginTokens(policy?.originTokens))) add(origin);
+  // The bound origin of SHIP_GIT_TOKEN is not an allowlist entry (it only says
+  // where that token may go), but a credential does go there.
+  const bound = parseCredentialOrigin(policy?.gitTokenOrigin);
+  if (bound !== undefined && bound !== null) add(bound);
+  return [...out];
+}
+
+/**
+ * The credential a run would present to `origin` — credentialFor's order
+ * without its per-repository allowlist gate, for checks that ask about a
+ * forge rather than a repository (`teploy-ship join`): the exact
+ * SHIP_GIT_TOKENS entry, then SHIP_GITHUB_TOKEN for github.com, then
+ * SHIP_GIT_TOKEN unless SHIP_GIT_TOKEN_ORIGIN binds it elsewhere (or, being
+ * malformed, to nothing). Empty when no credential would be sent.
+ */
+export function credentialForOrigin(origin: string, config: RepoPolicyConfig): string {
+  const base = origin.toLowerCase().replace(/\/+$/, "");
+  const exact = parseOriginTokens(config.originTokens)[base];
+  if (exact !== undefined && exact !== "") return exact;
+  let github = false;
+  try {
+    github = /(^|\.)github\.com$/.test(new URL(base).hostname);
+  } catch {
+    // not an origin: no GitHub token for it
+  }
+  if (github && config.githubToken !== undefined && config.githubToken !== "") return config.githubToken;
+  if (config.gitToken === undefined || config.gitToken === "") return "";
+  const bound = parseCredentialOrigin(config.gitTokenOrigin);
+  if (bound === undefined || bound === base) return config.gitToken;
+  return "";
+}

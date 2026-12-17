@@ -90,7 +90,7 @@ import type { BudgetGate } from "./budget-gate.js";
 import { NucleusAdmission } from "./admission.js";
 import type { AdmissionControl } from "./admission.js";
 import type { RepoPolicyConfig } from "./repo-policy.js";
-import { credentialWarnings, effectiveAllowlist, parseCredentialOrigin, parseOriginTokens, policyFromEnv } from "./repo-policy.js";
+import { credentialWarnings, forgeOrigins, policyFromEnv } from "./repo-policy.js";
 import {
   colocationOverrideNotice,
   colocationOverridden,
@@ -2587,29 +2587,6 @@ export async function checkForgeColocation(deps: {
   process.exit(3);
 }
 
-/**
- * The origins Ship would send a git credential to: every allowlist entry, plus
- * every origin with a token configured. Those are exactly the forges a run can
- * clone from, so they are exactly the ones worth asking about.
- */
-export function forgeOrigins(policy?: RepoPolicyConfig): string[] {
-  const out = new Set<string>();
-  const add = (value: string | undefined): void => {
-    if (value === undefined || value === "") return;
-    try {
-      out.add(new URL(value).origin);
-    } catch {
-      // Allowlist entries may be origin+owner ("http://host:1234/tyler"); the
-      // URL parse above already handles those. Anything else is not an origin.
-    }
-  };
-  // effectiveAllowlist folds SHIP_REPO_ALLOWLIST together with every project
-  // record's clone URL, which is exactly the set a run can be pointed at.
-  for (const entry of effectiveAllowlist(policy ?? {})) add(entry.origin);
-  for (const origin of Object.keys(parseOriginTokens(policy?.originTokens))) add(origin);
-  // The bound origin of SHIP_GIT_TOKEN is not an allowlist entry (it only says
-  // where that token may go), but a credential does go there.
-  const bound = parseCredentialOrigin(policy?.gitTokenOrigin);
-  if (bound !== undefined && bound !== null) add(bound);
-  return [...out];
-}
+// forgeOrigins moved to repo-policy.ts so `teploy-ship join` can check the
+// same forges without importing the worker; re-exported for existing callers.
+export { forgeOrigins } from "./repo-policy.js";

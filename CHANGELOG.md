@@ -18,6 +18,13 @@ All notable changes to Teploy Ship are recorded here.
   inline scripts are admitted by hash and the framework's by a per-response
   nonce; any other inline script is now blocked by the browser.
 
+### Fixed
+- `teploy-ship join` checks every forge the worker would send a credential
+  to — the allowlist's origins plus those named in `SHIP_GIT_TOKENS` and
+  `SHIP_GIT_TOKEN_ORIGIN` — with the token a run would present there
+  (binding included). A deployment that named its forges only through the
+  token settings used to be told there was no forge to check.
+
 ## [0.7.0] - 2026-12-16
 
 December 2026 security audit release.
