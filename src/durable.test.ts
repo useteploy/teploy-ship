@@ -26,6 +26,7 @@ import { SETTLE_NUDGE, SETTLE_STOP } from "./recovery.js";
 import { runVerificationSummary } from "./verification-summary.js";
 import type { WarmState } from "./warm.js";
 import { withBoundedReads } from "./testing/bounded-read-fake.js";
+import { SKIP_NO_HTTP_BACKEND, authForge } from "./testing/auth-forge.js";
 
 /**
  * The paragraph a workspace run with no suite renders as its `summary`
@@ -6860,4 +6861,151 @@ test("a PRE-PR log (rate-limited think FAILED the run) replays failed under park
     0,
     "the thrown StepError was never reclassified into a marker",
   );
+});
+
+// --- SHIP-02 tier 2, live 2026-12-17: no workspace exec ever carries the forge token ---
+
+test("SHIP-02 tier 2 (live 2026-12-17): across clone, push, merge park, rebase push, thread snapshot and a warm follow-up, no workspace exec, upload or file carries the forge token", { skip: SKIP_NO_HTTP_BACKEND, timeout: 300_000 }, async () => {
+  process.env.SHIP_GIT_STAGING_DIR ??= await mkdtemp(join(tmpdir(), "ship-git-staging-"));
+  const TOKEN = "FORGE-TOKEN-lifecycle-never-in-the-workspace-0123456789";
+  // Every spelling a leak could take: raw, `token:`, and every base64 offset form of both.
+  const spellings = [TOKEN, `${TOKEN}:`].flatMap((value) => {
+    const bytes = Buffer.from(value, "utf8");
+    const forms = [value, bytes.toString("base64")];
+    for (let k = 0; k < 3; k++) {
+      const encoded = Buffer.concat([Buffer.alloc(k), bytes]).toString("base64");
+      forms.push(encoded.slice(Math.ceil((8 * k) / 6), Math.floor((8 * (k + bytes.length)) / 6)));
+    }
+    return forms;
+  });
+  const carries = (text: string): boolean => {
+    if (spellings.some((form) => text.includes(form))) return true;
+    // An env value or file that is itself base64 (the old scan's needle list).
+    for (const blob of text.match(/[A-Za-z0-9+/=]{16,}/g) ?? []) {
+      const decoded = Buffer.from(blob, "base64").toString("latin1");
+      if (spellings.some((form) => decoded.includes(form))) return true;
+    }
+    return false;
+  };
+
+  const forgeRoot = await mkdtemp(join(tmpdir(), "life-forge-"));
+  const forge = await authForge(forgeRoot, TOKEN);
+  await mkdir(join(forgeRoot, "acme"), { recursive: true });
+  const seed = new LocalExecutor({ root: await mkdtemp(join(tmpdir(), "life-seed-")), env: { GIT_CONFIG_GLOBAL: "/dev/null" } });
+  const seeded = await seed.exec(
+    "git init -q -b main . && git config user.email t@t && git config user.name t && printf 'hello\\n' > f.txt && git add -A && git commit -qm seed && " +
+      `git clone -q --bare . ${forge.bare} && git -C ${forge.bare} config http.receivepack true`,
+  );
+  assert.equal(seeded.exitCode, 0, seeded.stderr);
+
+  // Every request the run makes of its workspaces, recorded: argv, env, uploads.
+  const rig = await threadWarmProvider();
+  const seen: Array<{ kind: string; text: string }> = [];
+  const attach = rig.provider.attach.bind(rig.provider);
+  rig.provider.attach = (handle: string): AgentExecutor => {
+    const inner = attach(handle);
+    return {
+      exec: async (command, options) => {
+        seen.push({ kind: "exec argv", text: command });
+        for (const [name, value] of Object.entries(options?.env ?? {})) seen.push({ kind: `exec env ${name}`, text: value });
+        return await inner.exec(command, options);
+      },
+      putFile: async (path, data) => {
+        seen.push({ kind: "upload", text: `${path}\n${typeof data === "string" ? data : Buffer.from(data).toString("latin1")}` });
+        return await inner.putFile(path, data);
+      },
+      getFile: (path) => inner.getFile(path),
+      destroy: () => inner.destroy(),
+    } as AgentExecutor;
+  };
+
+  const orig = globalThis.fetch;
+  (globalThis as unknown as { fetch: unknown }).fetch = (url: unknown) => {
+    const href = String(url);
+    if (href.endsWith("/merge")) {
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ sha: "merged1234" }), text: () => Promise.resolve("") });
+    }
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ number: 1, html_url: "http://example/acme/app/pulls/1", body: "", title: "", state: "open", merged: false }),
+      text: () => Promise.resolve(""),
+    });
+  };
+  try {
+    const store = new MemoryEventStore();
+    await store.append("run-root", { v: 1, seq: 0, type: "run-started", at: "2026-12-17T00:00:00Z", data: { workflow: "coding-agent", input: { task: "root" } } });
+    const cfg = new MemoryRuntimeConfig();
+    const repo = `${forge.ref.base}/acme/app`;
+    const workflowFor = (script: string[]) =>
+      durableAgent({
+        model: reactiveModel(script).model,
+        executor: rig.provider,
+        workdir: ".",
+        repoPolicy: { gitToken: TOKEN },
+        threadWarm: threadWarmStore(cfg),
+        loadEvents: (runId) => store.load(runId),
+      });
+
+    // 1. Clone → edit → suite → push → merge park (snapshot) → the base moves
+    //    → approve → rebase + force-with-lease push → merge → thread warmth.
+    const parkedInput = {
+      task: "add the big file",
+      repo,
+      changeClass: true,
+      mergeGate: true,
+      tests: true,
+      testCommand: "true",
+      warmParks: true,
+      warmThread: true,
+      parentRunId: "run-root",
+    };
+    const wf = workflowFor(SERIOUS_SCRIPT);
+    const parked = await executeRun({ workflow: wf, runId: "run-life-park", store, input: parkedInput });
+    assert.equal(parked.eventName, MERGE_EVENT, "the run parks at the merge boundary");
+    let events = await store.load("run-life-park");
+    assert.equal(stepResult(events, "repo-push")?.kind, "pushed", "pushed through the worker to the authenticated forge");
+    assert.ok(typeof stepResult(events, "merge-snapshot") === "string", "the park took its image (the scan passed)");
+    const moved = await seed.exec(`echo moved > other.txt && git add -A && git commit -qm 'move main' && git push -q ${forge.bare} main`);
+    assert.equal(moved.exitCode, 0, moved.stderr);
+    await deliverEvent(store, "run-life-park", MERGE_EVENT, { approved: true });
+    assert.equal((await executeRun({ workflow: wf, runId: "run-life-park", store, input: parkedInput })).status, "completed");
+    events = await store.load("run-life-park");
+    assert.equal(stepResult(events, "merge-rebase")?.kind, "rebased", "the rebase pushed again");
+    const record = await threadWarmStore(cfg).get("run-root");
+    assert.ok(record !== null, "the thread has warmth");
+
+    // 2. A follow-up boots from that image, fetches, edits, pushes, and
+    //    snapshots its live workspace (the in-workspace thread-snapshot scan).
+    const follow = await executeRun({
+      workflow: workflowFor(["```bash\nprintf 'follow-up\\n' >> f.txt\n```", "```finish\nfollowed up\n```"]),
+      runId: "run-life-follow",
+      store,
+      input: { task: "follow up", repo, warmThread: true, warmParks: true, parentRunId: "run-life-park", threadWarm: { image: record!.image, head: record!.head } },
+    });
+    assert.equal(follow.status, "completed");
+    const followEvents = await store.load("run-life-follow");
+    assert.equal((stepOutput(followEvents, "repo-setup") as { result?: { via?: string } } | undefined)?.result?.via, "thread-warm", "the follow-up booted warm");
+    assert.equal(stepResult(followEvents, "repo-push")?.kind, "pushed");
+    assert.ok(typeof stepResult(followEvents, "thread-snapshot")?.image === "string", "the live thread snapshot passed its scan");
+
+    // Not vacuous: the token reached the forge, and the scans ran in the workspace.
+    assert.ok(forge.authed > 0, "the forge saw the credential");
+    assert.ok(seen.length > 50, "the workspace saw the whole run");
+    // Positive control for the detector: the shape 0.7.1 sent (the needle
+    // list, base64-wrapped, in SHIP_NEEDLES_B64) is caught. A native run
+    // forwards no harness credential, so with the forge token worker-scoped
+    // the in-workspace scans have nothing to carry and do not run at all.
+    assert.ok(carries(Buffer.from(`${TOKEN}\nship-needle-check-5f3d9a`).toString("base64")), "the detector sees the old needle env");
+    const leaks = seen.filter((s) => carries(s.text)).map((s) => s.kind);
+    assert.deepEqual(leaks, [], "no workspace exec argv, exec env or upload carries any form of the forge token");
+    // Nor does any workspace file at the end.
+    for (const dir of rig.workspaces.values()) {
+      const grep = await new LocalExecutor({ root: dir }).exec(`grep -rIl -F -e '${TOKEN}' . 2>/dev/null | head -n 3`);
+      assert.equal(grep.stdout.trim(), "", "no workspace file holds the token");
+    }
+  } finally {
+    globalThis.fetch = orig;
+    await forge.close();
+  }
 });

@@ -97,6 +97,7 @@ import { reproHoldReason, reproParkNote, runReproTestGate, type ReproTestStep } 
 import { detectFromWorkspace } from "./test-detect.js";
 import { refusalMessage, warningMessage } from "./publish-policy.js";
 import type { RepoCheckout, RepoRef } from "./git.js";
+import { OutgoingCredentialError, gitOutsideSandbox } from "./git-outside.js";
 import { assertRepoAllowed, credentialFor, policyFromEnv } from "./repo-policy.js";
 import type { RepoPolicyConfig, RepoTrust } from "./repo-policy.js";
 import type { ForkSourceRecord } from "./fork.js";
@@ -2247,6 +2248,7 @@ export function durableAgent(
               head,
               ...(evicted.length > 0 ? { evicted: evicted.length } : {}),
               ...(gate.warning !== undefined ? { credentialScanWarning: gate.warning } : {}),
+              ...(gate.note !== undefined ? { credentialScanNote: gate.note } : {}),
             };
            } catch (error) {
             // Found live 2026-10-18: a run that parked at approve-merge had its
@@ -4198,14 +4200,29 @@ async function publishIfRepoRun(
       }
     }
     const warned = credentialScanWarning !== undefined ? { credentialScanWarning } : {};
-    const result = await commitAndPush(executor, {
-      ref,
-      token,
-      checkout: co,
-      message: `${input.task.slice(0, 68)}\n\nTeploy Ship ${ctx.runId}`,
-      ...(headToken !== "" ? { headToken } : {}),
-      ...(trailers.length > 0 ? { trailers } : {}),
-    });
+    let result: Awaited<ReturnType<typeof commitAndPush>>;
+    try {
+      result = await commitAndPush(executor, {
+        ref,
+        token,
+        checkout: co,
+        message: `${input.task.slice(0, 68)}\n\nTeploy Ship ${ctx.runId}`,
+        ...(headToken !== "" ? { headToken } : {}),
+        ...(trailers.length > 0 ? { trailers } : {}),
+      });
+    } catch (error) {
+      // The worker-side half of the scan (git-outside.ts): the forge token
+      // in what the push would publish. A finding, recorded like the
+      // workspace scan's — never retried into a push.
+      if (error instanceof OutgoingCredentialError) {
+        return {
+          kind: "refused" as const,
+          message: `Ship refused to push this run's diff: ${error.message}. The work is still in this run's log. Remove the file and rotate the credential, then run the task again.`,
+          ...warned,
+        };
+      }
+      throw error;
+    }
     return result.kind === "refused"
       ? { kind: "refused" as const, message: refusalMessage(result.screen), ...warned }
       : result.kind === "pushed"
@@ -4577,6 +4594,9 @@ async function mergeBoundaryGate(
           snapshotScanRoots([...(input.harness !== undefined ? [input.harness.id] : []), ...(input.harnessAttempts ?? []).map((a) => a.id)]),
         );
         if ("refuse" in gate) return { skipped: `no image: ${gate.refuse}` };
+        // The step records the bare image ref (the sweeper's shape), so the
+        // scan's skip note goes to the log.
+        if (gate.note !== undefined) console.warn(`run ${ctx.runId}: merge park snapshot: ${gate.note}`);
         return await config.executor.snapshot!(h);
       });
       const image = typeof parkImage === "string" ? parkImage : undefined;
@@ -5435,11 +5455,17 @@ function parkCanSnapshot(
  */
 function checkoutSecrets(repo: string | undefined, checkout: RepoCheckout | null, repoPolicy: RepoPolicyConfig): KnownSecret[] {
   const out: KnownSecret[] = [];
+  // With git on the worker (SHIP-02 tier 2) the workspace never receives the
+  // token, so it is worker-scoped: scrubbed from everything Ship records,
+  // matched by the worker-side push scan (git-outside.ts), and never carried
+  // into an in-workspace exec — the 2026-12-17 live proof found the
+  // workspace credential scan handing it over as its own needle.
+  const scope = gitOutsideSandbox() ? ({ scope: "worker" } as const) : {};
   for (const url of [repo, checkout?.headRepo]) {
     if (url === undefined) continue;
     try {
       const token = credentialFor(parseRepoUrl(url), repoPolicy);
-      if (token !== "") out.push({ name: "git-token", value: token }, { name: "git-token", value: `${token}:` });
+      if (token !== "") out.push({ name: "git-token", value: token, ...scope }, { name: "git-token", value: `${token}:`, ...scope });
     } catch {
       // not resolvable now: nothing to add
     }

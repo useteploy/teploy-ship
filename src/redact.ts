@@ -106,6 +106,22 @@ export function safeForDisplay(text: string, max?: number, env?: NodeJS.ProcessE
 export interface KnownSecret {
   name: string;
   value: string;
+  /**
+   * `worker`: a credential the workspace is never handed (the forge token
+   * when git runs on the worker, SHIP_GIT_OUTSIDE_SANDBOX). Scrubs on the
+   * worker still use it; anything that EXECUTES IN THE WORKSPACE must not
+   * carry it in any form — an exec's environment, argv and files are
+   * readable by every other process of the run user (/proc/<pid>/environ),
+   * so a scan that took it in would hand it to the agent (2026-12-17 live
+   * proof). Absent: the workspace already holds the value by design (a
+   * forwarded harness credential, or the in-container git's token).
+   */
+  scope?: "worker";
+}
+
+/** The secrets the workspace itself already holds — the only ones an in-workspace exec may carry. */
+export function workspaceHeldSecrets(secrets: readonly KnownSecret[]): KnownSecret[] {
+  return secrets.filter((secret) => secret.scope !== "worker");
 }
 
 /**

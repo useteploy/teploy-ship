@@ -129,5 +129,9 @@ WORKDIR /work
 
 # The no-root invariant, checked against the FINAL image (every layer above
 # could have widened it): nothing ahead of /usr/bin on PATH is writable by the
-# sandbox user, and sudo is not installed.
-RUN runuser -u ship -- sh -c 'for d in $(printf %s "$PATH" | tr ":" " "); do case "$d" in /usr/bin|/bin) break ;; esac; if [ -w "$d" ]; then echo "PATH entry $d is writable by the sandbox user ahead of /usr/bin" >&2; exit 1; fi; done; if command -v sudo >/dev/null 2>&1; then echo "sudo must not be installed" >&2; exit 1; fi; test "$(command -v git)" = /usr/bin/git'
+# sandbox user, and sudo is not installed. First, the build's leftovers in
+# /tmp and /var/tmp go (a root-only node compile cache and bun shared object
+# were found there 2026-12-17): the snapshot credential scan walks both, and
+# the image ships them empty — checked here too.
+RUN rm -rf /tmp/* /tmp/.[!.]* /tmp/..?* /var/tmp/* /var/tmp/.[!.]* /var/tmp/..?* \
+    && runuser -u ship -- sh -c 'for d in $(printf %s "$PATH" | tr ":" " "); do case "$d" in /usr/bin|/bin) break ;; esac; if [ -w "$d" ]; then echo "PATH entry $d is writable by the sandbox user ahead of /usr/bin" >&2; exit 1; fi; done; if command -v sudo >/dev/null 2>&1; then echo "sudo must not be installed" >&2; exit 1; fi; test "$(command -v git)" = /usr/bin/git; if [ -n "$(find /tmp /var/tmp -mindepth 1 -print 2>/dev/null | head -n 1)" ]; then echo "/tmp and /var/tmp must be empty at the end of the build" >&2; exit 1; fi'

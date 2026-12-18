@@ -13,6 +13,7 @@ import { commitAndPush, recordBaseSha, setupRepo, type RepoRef } from "./git.js"
 import {
   CACHE_REF_TTL_MS,
   GC_INTERVAL_MS,
+  OutgoingCredentialError,
   SANDBOX_UPLOAD_MAX_BYTES,
   UPLOAD_PART_BYTES,
   bundleMaxBytes,
@@ -21,6 +22,7 @@ import {
   outsideFetch,
   outsidePush,
   pullBounded,
+  scanOutgoingObjects,
   stagingRoot,
   sweepGitStaging,
 } from "./git-outside.js";
@@ -511,4 +513,69 @@ for (const legacy of [false, true]) test(`live finding: a branch forked further 
   const head = (await work.exec("git rev-parse HEAD")).stdout.trim();
   await outsidePush(work, ref, "", { sha: head, branch: "ship/forked", bases: ["old"] });
   assert.equal((await new LocalExecutor({ root: bare }).exec("git rev-parse refs/heads/ship/forked")).stdout.trim(), head);
+});
+
+test("SHIP-02 tier 2 (live 2026-12-17): the worker matches the forge token in what a push would publish — content, base64, file name, message, merge — and refuses before the forge sees it", { timeout: 120_000 }, async () => {
+  const token = "FORGE-TOKEN-worker-side-scan-0123456789";
+  const cases: Array<[string, (t: string) => string]> = [
+    ["file content", (t) => `printf '%s\\n' '${t}' > leak.txt && git add -A && git commit -qm leak`],
+    ["base64 inside a file", (t) => `printf 'blob: %s\\n' '${Buffer.from(`x-access-token:${t}`).toString("base64")}' > leak.txt && git add -A && git commit -qm leak`],
+    ["the basic-auth form", (t) => `printf 'Authorization: Basic %s\\n' '${Buffer.from(`${t}:`).toString("base64")}' > leak.txt && git add -A && git commit -qm leak`],
+    ["a file name", (t) => `mkdir -p d && : > 'd/${t}' && git add -A && git commit -qm leak`],
+    ["a commit message", (t) => `echo clean > c.txt && git add -A && git commit -qm 'token ${t}'`],
+    ["added, then removed in a later commit", (t) => `printf '%s\\n' '${t}' > leak.txt && git add -A && git commit -qm add && git rm -q leak.txt && git commit -qm remove`],
+    ["an evil merge", (t) => `git checkout -q -b side && echo s > s.txt && git add -A && git commit -qm side && git checkout -q - && echo m > m.txt && git add -A && git commit -qm main-side && git merge -q --no-ff --no-commit side && printf '%s\\n' '${t}' > merge-only.txt && git add -A && git commit -qm merge`],
+  ];
+  for (const [label, leak] of cases) {
+    const { ref, bare } = await forge(`outside-scan-${cases.findIndex((c) => c[0] === label)}`);
+    const work = new LocalExecutor({ root: await mkdtemp(join(tmpdir(), "outside-scan-work-")), env: { GIT_CONFIG_GLOBAL: "/dev/null" } });
+    const checkout = await setupRepo(work, { ref, token, runId: "run-scan" });
+    await work.exec("git config user.email t@t && git config user.name t");
+    const made = await work.exec(leak(token));
+    assert.equal(made.exitCode, 0, `${label}: ${made.stderr}`);
+    const sha = (await work.exec("git rev-parse HEAD")).stdout.trim();
+    await assert.rejects(
+      outsidePush(work, ref, token, { sha, branch: checkout.branch, bases: ["main"] }),
+      (e: Error) => e instanceof OutgoingCredentialError && /credential-material/.test(e.message) && !e.message.includes(token),
+      `${label}: refused, by name only`,
+    );
+    const remote = await new LocalExecutor({ root: bare }).exec(`git rev-parse -q --verify refs/heads/${checkout.branch}`);
+    assert.equal(remote.stdout.trim(), "", `${label}: nothing reached the forge`);
+  }
+
+  // A clean push goes through, and the scan covers only what is new: the
+  // base history is not re-judged.
+  const { ref, bare } = await forge("outside-scan-clean");
+  const work = new LocalExecutor({ root: await mkdtemp(join(tmpdir(), "outside-scan-clean-work-")), env: { GIT_CONFIG_GLOBAL: "/dev/null" } });
+  const checkout = await setupRepo(work, { ref, token, runId: "run-clean" });
+  await work.exec("git config user.email t@t && git config user.name t && echo fine > ok.txt && git add -A && git commit -qm ok");
+  const sha = (await work.exec("git rev-parse HEAD")).stdout.trim();
+  await outsidePush(work, ref, token, { sha, branch: checkout.branch, bases: ["main"] });
+  assert.equal((await new LocalExecutor({ root: bare }).exec(`git rev-parse refs/heads/${checkout.branch}`)).stdout.trim(), sha);
+
+  // SHIP_CREDENTIAL_SCAN=warn pushes anyway; the scanner itself finds by name.
+  const was = process.env.SHIP_CREDENTIAL_SCAN;
+  process.env.SHIP_CREDENTIAL_SCAN = "warn";
+  try {
+    await work.exec(`printf '%s\\n' '${token}' > leak.txt && git add -A && git commit -qm leak`);
+    const warned = (await work.exec("git rev-parse HEAD")).stdout.trim();
+    await outsidePush(work, ref, token, { sha: warned, branch: checkout.branch, bases: ["main"] });
+    assert.equal((await new LocalExecutor({ root: bare }).exec(`git rev-parse refs/heads/${checkout.branch}`)).stdout.trim(), warned);
+  } finally {
+    if (was === undefined) delete process.env.SHIP_CREDENTIAL_SCAN;
+    else process.env.SHIP_CREDENTIAL_SCAN = was;
+  }
+  const verdict = await scanOutgoingObjects(stagingFor(bare), stagingRoot(), sha, [], [{ name: "git-token", value: token }]);
+  assert.deepEqual(verdict, { names: [], forms: 0 }, "the clean commit's whole history holds no form of it");
+});
+
+test("SHIP-02 tier 2: commitAndPush matches the run's other forge token too (a fork pull request holds two)", { timeout: 60_000 }, async () => {
+  const { ref } = await forge("outside-scan-two");
+  const work = new LocalExecutor({ root: await mkdtemp(join(tmpdir(), "outside-scan-two-work-")), env: { GIT_CONFIG_GLOBAL: "/dev/null" } });
+  const checkout = await setupRepo(work, { ref, token: "", runId: "run-two" });
+  await work.exec(`git config user.email t@t && git config user.name t && printf '%s\\n' 'BASE-REPO-TOKEN-0123456789' > leak.txt`);
+  await assert.rejects(
+    commitAndPush(work, { ref, token: "BASE-REPO-TOKEN-0123456789", checkout: { ...checkout, headRepo: `file://${ref.cloneUrl}` }, message: "x", headToken: "HEAD-REPO-TOKEN-0123456789" }),
+    OutgoingCredentialError,
+  );
 });

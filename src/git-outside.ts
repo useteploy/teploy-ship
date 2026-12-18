@@ -51,7 +51,7 @@
  * Switch: SHIP_GIT_OUTSIDE_SANDBOX (default on). `off` restores the
  * in-container path (git-hardened.ts) — an escape hatch, not a mode to run.
  */
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
@@ -64,6 +64,8 @@ import { gitCredential, type RepoRef } from "./git.js";
 import { LOCK_STALE_MS, acquireStagingLock } from "./staging-lock.js";
 import { hardenedGitScript, shellQuote } from "./git-hardened.js";
 import { stateDir } from "./run-store.js";
+import type { KnownSecret } from "./redact.js";
+import { CREDENTIAL_MATERIAL_CODE, CREDENTIAL_SCAN_CODE, credentialScanMode, scanNeedles } from "./thread-warm.js";
 
 /** Is the outside-the-sandbox transport selected? Default yes; `off`/`0`/`false`/`no` selects the in-container path. */
 export function gitOutsideSandbox(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -404,6 +406,89 @@ async function stagingHas(dir: string, root: string, shas: string[]): Promise<Se
   return have;
 }
 
+/**
+ * A push the worker-side credential scan refused: the objects it would
+ * publish hold a worker-held credential value. Names only, never a value.
+ */
+export class OutgoingCredentialError extends Error {
+  constructor(
+    readonly names: string[],
+    readonly forms: number,
+  ) {
+    super(
+      `${CREDENTIAL_MATERIAL_CODE}: what this push would publish holds ${forms} worker-held credential value form(s) ` +
+        `(${names.join(", ")}). Nothing was pushed; remove the material and rotate the credential`,
+    );
+    this.name = "OutgoingCredentialError";
+  }
+}
+
+/** The worker-side scan's deadline. Bounded by SHIP_GIT_BUNDLE_MAX_BYTES of new objects. */
+const OUTGOING_SCAN_TIMEOUT_MS = 300_000;
+
+/**
+ * The worker-side half of the exact-value scan (SHIP-02 tier 2). The forge
+ * token never enters the workspace, so the workspace's own push scan cannot
+ * carry it as a needle without handing it over (the 2026-12-17 live proof
+ * read it from that exec's environment). The push publishes from THIS
+ * staging repository, so the match runs here, over exactly the objects the
+ * push would carry that staging's tips (everything already fetched from or
+ * pushed to the forge) do not: every new commit, tree and blob, raw —
+ * commit messages, file names, file bytes, merge commits included. Streamed
+ * through a fixed-string matcher, never held whole; any producer failure is
+ * a scan failure, and the caller holds the push.
+ */
+export async function scanOutgoingObjects(
+  dir: string,
+  root: string,
+  sha: string,
+  exclude: readonly string[],
+  secrets: readonly KnownSecret[],
+): Promise<{ names: string[]; forms: number }> {
+  const needles = scanNeedles(secrets);
+  if (needles.size === 0) return { names: [], forms: 0 };
+  const list = [...needles.keys()].map((text) => ({ text, bytes: Buffer.from(text, "utf8") }));
+  const keep = Math.max(...list.map((n) => n.bytes.length)) - 1;
+  const found = new Set<string>();
+  let carry = Buffer.alloc(0);
+  const env = workerEnv(root);
+  const git = ["-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0"];
+  await new Promise<void>((resolve, reject) => {
+    const revs = spawn("git", [...git, "rev-list", "--objects", "--no-object-names", "--ignore-missing", "--stdin"], { cwd: dir, env, stdio: ["pipe", "pipe", "ignore"] });
+    const cat = spawn("git", [...git, "cat-file", "--batch"], { cwd: dir, env: { ...env, GIT_NO_REPLACE_OBJECTS: "1" }, stdio: ["pipe", "pipe", "ignore"] });
+    let pending = 2;
+    let failure: string | undefined;
+    const timer = setTimeout(() => {
+      failure ??= `timed out after ${OUTGOING_SCAN_TIMEOUT_MS / 1000}s`;
+      revs.kill("SIGKILL");
+      cat.kill("SIGKILL");
+    }, OUTGOING_SCAN_TIMEOUT_MS);
+    const done = (what: string) => (code: number | null) => {
+      if (code !== 0) failure ??= `${what} exited ${code ?? "on a signal"}`;
+      if (--pending === 0) {
+        clearTimeout(timer);
+        if (failure !== undefined) reject(new Error(failure));
+        else resolve();
+      }
+    };
+    revs.on("error", (e) => (failure ??= `rev-list: ${e.message}`));
+    cat.on("error", (e) => (failure ??= `cat-file: ${e.message}`));
+    revs.stdin.on("error", () => undefined);
+    cat.stdin.on("error", () => undefined);
+    revs.stdout.pipe(cat.stdin);
+    cat.stdout.on("data", (chunk: Buffer) => {
+      const hay = carry.length === 0 ? chunk : Buffer.concat([carry, chunk]);
+      for (const needle of list) if (!found.has(needle.text) && hay.includes(needle.bytes)) found.add(needle.text);
+      carry = keep > 0 ? Buffer.from(hay.subarray(Math.max(0, hay.length - keep))) : Buffer.alloc(0);
+    });
+    revs.on("close", done("rev-list"));
+    cat.on("close", done("cat-file"));
+    revs.stdin.end(`${sha}\n${exclude.map((tip) => `^${tip}\n`).join("")}`);
+  });
+  const names = [...new Set([...found].map((text) => needles.get(text)!))];
+  return { names, forms: found.size };
+}
+
 // ── the workspace side (credential-free, in the agent's container) ─────────
 
 const TRANSFER_DIR = ".git/ship-transfer";
@@ -635,7 +720,14 @@ export async function outsidePush(
   executor: AgentExecutor,
   remote: RepoRef,
   token: string,
-  options: { sha: string; branch: string; lease?: string; bases?: string[] },
+  options: {
+    sha: string;
+    branch: string;
+    lease?: string;
+    bases?: string[];
+    /** Further worker-held credentials the outgoing objects must not carry (this push's own token is always matched). */
+    secrets?: readonly KnownSecret[];
+  },
 ): Promise<void> {
   if (!SHA.test(options.sha)) throw new Error(`refusing to push ${JSON.stringify(options.sha)}: not a full commit id`);
   if (options.lease !== undefined && !SHA.test(options.lease)) throw new Error("refusing a lease that is not a full commit id");
@@ -722,8 +814,36 @@ export async function outsidePush(
   //    made it) goes, and the next gc takes the objects.
   const lease = options.lease !== undefined ? `--force-with-lease=${branch}:${options.lease} ` : "";
   const cachedBefore = tips.includes(options.sha);
+  const scanSecrets: KnownSecret[] = [
+    ...(token !== "" ? [{ name: "git-token", value: token }, { name: "git-token", value: `${token}:` }] : []),
+    ...(options.secrets ?? []),
+  ];
+  const scanMode = credentialScanMode();
   const pushed = await withLock(dir, async () => {
     await cacheRef(dir, root, options.sha);
+    // The worker-side credential scan, before anything leaves: the objects
+    // this push would publish, matched for the worker-held credentials
+    // (this push's token, and whatever the caller adds). Under
+    // SHIP_CREDENTIAL_SCAN=warn a finding is logged and the push proceeds;
+    // =off skips it; a scan that could not run holds the push.
+    if (scanMode !== "off") {
+      let verdict: { names: string[]; forms: number };
+      try {
+        verdict = await scanOutgoingObjects(dir, root, options.sha, tips, scanSecrets);
+      } catch (error) {
+        if (!cachedBefore) await dropCacheRef(dir, root, options.sha);
+        throw new Error(`${CREDENTIAL_SCAN_CODE}: the worker-side credential scan over this push could not run (${error instanceof Error ? error.message : String(error)}); nothing was pushed`);
+      }
+      if (verdict.names.length > 0) {
+        const refusal = new OutgoingCredentialError(verdict.names, verdict.forms);
+        if (scanMode === "warn") {
+          console.warn(`SHIP_CREDENTIAL_SCAN=warn: pushed ${options.sha.slice(0, 12)} despite: ${refusal.message}`);
+        } else {
+          if (!cachedBefore) await dropCacheRef(dir, root, options.sha);
+          throw refusal;
+        }
+      }
+    }
     const result = await stagingCredentialed(dir, root, remote, token, `ship_git push ${lease}"$SHIP_GIT_URL" ${options.sha}:${branch} 2>&1`);
     if (result.code !== 0 && !cachedBefore) await dropCacheRef(dir, root, options.sha);
     return result;

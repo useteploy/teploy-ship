@@ -33,7 +33,7 @@ import type { AgentExecutor } from "@neutron-build/agents";
 
 import type { SandboxOverrides } from "./durable.js";
 import { canonicalRepositoryURL } from "./repository-reference.js";
-import { EXACT_SCRUB_MIN_LENGTH, scrubExact } from "./redact.js";
+import { EXACT_SCRUB_MIN_LENGTH, scrubExact, workspaceHeldSecrets } from "./redact.js";
 import type { KnownSecret } from "./redact.js";
 
 /** Decision 16: the deployment default for SHIP_WARM_THREAD_TTL_SEC. */
@@ -234,7 +234,7 @@ const SCAN_TIMEOUT_MS = 120_000;
  * values are matched on their distinctive lines: every line at least the
  * scrub floor long, placeholders dropped.
  */
-function scanNeedles(secrets: readonly KnownSecret[]): Map<string, string> {
+export function scanNeedles(secrets: readonly KnownSecret[]): Map<string, string> {
   const needles = new Map<string, string>();
   const add = (line: string, name: string): void => {
     const trimmed = line.trim();
@@ -342,7 +342,7 @@ export function credentialScanMode(env: NodeJS.ProcessEnv = process.env): Creden
  * (commitAndPush cannot push without `origin/<base>` either).
  */
 export type CredentialScanOutcome =
-  | { kind: "clean" }
+  | { kind: "clean"; skippedUnreadable?: number }
   | { kind: "material"; names: string[]; forms: number; reason: string }
   | { kind: "failed"; why: string; noBase: boolean; reason: string };
 
@@ -407,7 +407,11 @@ export function pushScanCommand(base: string, baseSha?: string): string {
  * an agent left behind cannot hang it, and symlinks are not followed below
  * the root. A root that does not exist is skipped (a container with no
  * ~/.codex is normal); one that exists but cannot be read, or a walk that
- * errors anywhere, is a scan error. A bounded root (ScanRoot) adds
+ * errors anywhere, is a scan error — with one carve-out: a file or
+ * directory the run user neither owns, nor can read, nor can write is
+ * passed over and counted (stderr `scan-skipped-unreadable N`), because no
+ * process of the run user can have written it. Anything the run user owns
+ * or can write but cannot read still fails the scan. A bounded root (ScanRoot) adds
  * `-maxdepth`, `-size` and its own prunes. The walk stops at the first root
  * that matches: the refusal is already certain.
  */
@@ -430,9 +434,31 @@ export function snapshotScanCommand(roots: readonly ScanRoot[]): string {
       '[ -r "$r" ] || { echo scan-root-unreadable; exit 7; }; p="$r"; m=; ' +
       // -mindepth 1 keeps the prune off the root itself (the ~/.cache root).
       'if [ -d "$r" ]; then [ -x "$r" ] || { echo scan-root-unreadable; exit 7; }; p="$r/"; m="-mindepth 1"; fi; ' +
-      `find "$p" $m${depth} \\( ${prune}-name "$b" \\) -prune -o -type f${size} ` +
-      `-exec sh -c 'grep -a -h -F -o -f "$0" -- "$@"; [ $? -le 1 ]' "$f" {} + >>"$d/hits" 2>/dev/null ` +
+      // Four branches. (1) The prunes. (2) A directory the run user does
+      // not own and cannot list: classified (below) and pruned instead of
+      // failing the walk. (3) Files the run user owns: grepped, and any
+      // error (one it made unreadable) fails the walk. (4) Files it does not
+      // own: the readable ones grepped, the rest classified.
+      //
+      // Classification, for something the run user cannot read: if it can
+      // WRITE it, the agent could have put bytes there it then hid from the
+      // scan, so it is recorded in "$d/locked" and the scan fails closed. If
+      // it can neither read nor write it and does not own it, no process of
+      // the run user — the agent, the harness, Ship's own execs — can have
+      // put anything in it (the images are sudo-free), so it is counted in
+      // "$d/skipped" and passed over: the image build's root-only leftovers
+      // in /tmp (2026-12-17 live proof: every park and thread snapshot was
+      // refused on them).
+      `find "$p" $m${depth} \\( ${prune}-name "$b" \\) -prune -o ` +
+      `-type d ! -user "$u" ! -exec sh -c '[ -r "$0" ] && [ -x "$0" ]' {} \\; ` +
+      `-exec sh -c 'if [ -w "$0" ]; then echo d >>"$1/locked"; else echo d >>"$1/skipped"; fi' {} "$d" \\; -prune -o ` +
+      `-type f${size} -user "$u" -exec sh -c 'grep -a -h -F -o -f "$0" -- "$@"; [ $? -le 1 ]' "$f" {} + -o ` +
+      `-type f${size} ! -user "$u" -exec sh -c '` +
+      'n=$0; o=$1; shift; for x do shift; ' +
+      'if [ -r "$x" ]; then set -- "$@" "$x"; elif [ -w "$x" ]; then echo f >>"$o/locked"; else echo f >>"$o/skipped"; fi; done; ' +
+      `[ $# -eq 0 ] || { grep -a -h -F -o -f "$n" -- "$@"; [ $? -le 1 ]; }' "$f" "$d" {} + >>"$d/hits" 2>/dev/null ` +
       '|| { echo scan-walk-failed; exit 7; }; ' +
+      '[ -s "$d/locked" ] && { echo scan-unreadable-writable; exit 7; }; ' +
       '[ -s "$d/hits" ] && { sort -u "$d/hits" || exit 2; exit 0; }; ' +
       "fi; "
     );
@@ -446,9 +472,12 @@ export function snapshotScanCommand(roots: readonly ScanRoot[]): string {
   return (
     scanPreamble() +
     (needsHome ? '[ -n "${HOME:-}" ] || { echo scan-no-home; exit 7; }; ' : "") +
-    'b=${d##*/}; : >"$d/hits"; ' +
+    'u=$(id -u) && [ -n "$u" ] || { echo scan-no-uid; exit 7; }; ' +
+    'b=${d##*/}; : >"$d/hits"; : >"$d/locked"; : >"$d/skipped"; ' +
     block(".") +
     blocks.join("") +
+    // The note rides stderr: stdout is the match list.
+    '[ -s "$d/skipped" ] && echo "scan-skipped-unreadable $(wc -l <"$d/skipped" | tr -d " ")" >&2; ' +
     'sort -u "$d/hits" || exit 2; exit 0'
   );
 }
@@ -471,7 +500,9 @@ export function snapshotScanCommand(roots: readonly ScanRoot[]): string {
  *     options.roots (snapshotScanRoots).
  *
  * The needles ride base64-encoded in the exec's own env, never the recorded
- * command, and are decoded into a private temp dir every exit path removes.
+ * command — and only values the workspace already holds
+ * (workspaceHeldSecrets): a worker-scoped credential never enters it. They
+ * are decoded into a private temp dir every exit path removes.
  * The scan FAILS CLOSED: a timeout, a thrown exec, a producer or walk error,
  * or a needle set that arrived empty or corrupted is `failed`, never clean.
  * A finding names a count and the credential NAMES only — never a filename
@@ -484,7 +515,15 @@ export async function workspaceSecretValueScan(
   options: { base?: string; baseSha?: string; roots?: ScanRoot[] } = {},
 ): Promise<CredentialScanOutcome> {
   if (secrets === undefined) return { kind: "clean" };
-  const needles = scanNeedles(secrets);
+  // This exec runs IN the workspace, and its environment is readable by every
+  // other process of the run user — the agent's background jobs included
+  // (/proc/<pid>/environ; the 2026-12-17 live proof read the forge token out
+  // of exactly this exec). Only values the workspace already holds may ride
+  // it. A worker-scoped credential (the forge token with git on the worker)
+  // was never handed over, so no byte the workspace holds can carry it from
+  // Ship; the push publishes through the worker, which matches it there
+  // (git-outside.ts scanOutgoingObjects).
+  const needles = scanNeedles(workspaceHeldSecrets(secrets));
   // No needles means every value was under the scrub floor or a documented
   // placeholder: clean by construction (nothing was handed over that this
   // scan could match) — distinct from a scan that ran and found nothing,
@@ -521,7 +560,10 @@ export async function workspaceSecretValueScan(
   }
   const matched = [...new Set(result.stdout.split("\n").map((l) => l.trim()).filter((l) => l !== "" && l !== NEEDLE_CHECK))];
   const names = [...new Set(matched.flatMap((m) => (needles.get(m) !== undefined ? [needles.get(m)!] : [])))];
-  if (names.length === 0) return { kind: "clean" };
+  if (names.length === 0) {
+    const skipped = Number(/^scan-skipped-unreadable (\d+)$/m.exec(result.stderr ?? "")?.[1]);
+    return Number.isInteger(skipped) && skipped > 0 ? { kind: "clean", skippedUnreadable: skipped } : { kind: "clean" };
+  }
   return {
     kind: "material",
     names,
@@ -555,10 +597,12 @@ export async function snapshotCredentialGate(
   roots: ScanRoot[],
   log: (line: string) => void = (line) => console.warn(line),
   mode: CredentialScanMode = credentialScanMode(),
-): Promise<{ refuse: string } | { warning?: string }> {
+): Promise<{ refuse: string } | { warning?: string; note?: string }> {
   if (mode === "off") return {};
   const outcome = await workspaceSecretValueScan(executor, secrets, what, { roots });
-  if (outcome.kind === "clean") return {};
+  if (outcome.kind === "clean") {
+    return outcome.skippedUnreadable !== undefined ? { note: skippedNote(outcome.skippedUnreadable) } : {};
+  }
   // A scan killed on its deadline never ran its EXIT trap, so its needle
   // file (the plaintext values) may still sit in /var/tmp — a snapshot
   // root. Sweep it as its own exec before any image; unconfirmed, the
@@ -571,6 +615,11 @@ export async function snapshotCredentialGate(
     return { warning: outcome.reason };
   }
   return { refuse: outcome.reason };
+}
+
+/** What a snapshot records when the scan passed over paths no process of the run user can have written. */
+export function skippedNote(count: number): string {
+  return `the credential scan passed over ${count} path(s) the run user can neither read nor write and does not own (image leftovers no run process can have written)`;
 }
 
 /** The command that removes every scan temp dir and confirms none is left. */
