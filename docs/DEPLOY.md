@@ -193,6 +193,36 @@ Log in with `SHIP_WEB_TOKEN` — or set the two bootstrap secrets below and
 let the first boot create a named admin — then add named accounts so people
 stop sharing it.
 
+### Deploying from a destination overlay
+
+The tracked `teploy.yml` is the template for Ship's own deployment, and it is
+public, so it names no real host: `server: your-server`, `bind: 127.0.0.1`, and
+no sandbox, Observe or preview addresses. The values that belong to one box go
+in a **gitignored destination overlay** beside it, `teploy.prod.yml`:
+
+```yaml
+# teploy.prod.yml (gitignored; example values)
+server: 100.64.0.10          # the box's tailnet address
+bind: 100.64.0.10            # the same address — see "Dashboard exposure"
+env:
+  SHIP_SANDBOX_URL: http://100.64.0.11:7439,http://100.64.0.12:7439
+  OBSERVE_ENDPOINT: http://100.64.0.10:3000
+  SHIP_PREVIEW_TAILNET_IP: 100.64.0.11
+  SHIP_PREVIEW_MAIN_URL: ship-preview-proof=http://100.64.0.11/
+```
+
+```sh
+teploy plan -d prod      # read-only: what the deploy would change
+teploy deploy -d prod
+```
+
+teploy merges the overlay over `teploy.yml`: scalars replace, `env:` and
+`volumes:` merge key by key, so the overlay carries only what differs. A bare
+`teploy deploy` (no `-d`) targets the placeholder and fails to connect —
+deliberately, so it cannot aim at the wrong box. `scripts/teploy-config.test.mjs`
+checks the bind rule on the public file and on any overlay present in the
+checkout. The source sync never sends teploy config or overlays to the server.
+
 ## 1b. Accounts and roles
 
 `SHIP_WEB_TOKEN` stays valid as an admin master credential and as the API
@@ -387,7 +417,8 @@ rule does **not** keep the LAN out (2026-12 audit, S-1). Pick one:
    The alternative is to allow non-local binds
    (`sysctl -w net.ipv4.ip_nonlocal_bind=1`, persisted in `/etc/sysctl.d/`),
    which lets Docker bind the address before it exists — box-wide, so prefer
-   the drop-in. Ship's own `teploy.yml` uses this shape.
+   the drop-in. Ship's own deployment uses this shape (its `bind:` is in the
+   destination overlay; see "Deploying from a destination overlay").
 
 `install.sh` does (2) when `--host` is a Tailscale address and (1)'s
 `bind: 127.0.0.1` otherwise; `--bind` overrides. Verify from a LAN machine
@@ -1333,7 +1364,8 @@ with the explanation rather than with a worker that exits during startup.
 
 ## Day-2
 
-- `teploy deploy` redeploys; secrets persist. Run state lives in the
+- `teploy deploy -d prod` redeploys (plain `teploy deploy` when your
+  `teploy.yml` names its own server); secrets persist. Run state lives in the
   store (the postgres accessory's volume) — containers are disposable.
 - The data volume (`/deployments/ship/volumes/ship-data`, mounted at `/data`)
   must be owned by uid 1000. `install.sh` does it on a fresh install; a volume
