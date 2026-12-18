@@ -10,17 +10,18 @@
 # the shape for a private/tailnet box. With no `bind:` teploy publishes on
 # EVERY interface, and Docker's DNAT bypasses ufw (a `ufw allow from
 # 100.64.0.0/10` rule does not gate it): the 2026-12 audit (S-1) found this
-# dashboard answering on the LAN in plain HTTP. So `bind:` below publishes on
-# the server's tailnet address only — the same address as `server:`, so every
-# existing client (forge webhooks, Dash, scripts) keeps working. The other
-# shape is 127.0.0.1 behind `tailscale serve` — docs/DEPLOY.md, "Dashboard
-# exposure".
+# dashboard answering on the LAN in plain HTTP. So `bind:` is always set: the
+# placeholder below is loopback, and the live box's overlay (teploy.prod.yml,
+# see `server:` below) binds the server's tailnet address only — the same
+# address as `server:`, so every existing client (forge webhooks, Dash,
+# scripts) keeps working. The other shape is 127.0.0.1 behind `tailscale
+# serve` — docs/DEPLOY.md, "Dashboard exposure".
 #
 # REBOOT ORDER: Docker will not start a container whose bind address does not
 # exist yet, so the box needs the drop-in in
 # deploy/host/docker-wait-for-tailscale.conf (dockerd waits for tailscaled's
-# address). Install it before deploying this file; the header of that file
-# says how. scripts/teploy-config.test.mjs fails if `bind:` goes missing.
+# address). Install it before deploying a tailnet bind; the header of that
+# file says how. scripts/teploy-config.test.mjs fails if `bind:` goes missing.
 #
 # Required secrets — set ONCE via `teploy secret set` from this directory
 # (never put values in this file):
@@ -60,13 +61,30 @@ app: ship
 # do not: SHIP_SANDBOX_URL points at compute-1, and src/colocation.ts refuses to
 # start if a sandbox daemon ever resolves to the forge's own machine.
 #
-# This was `smoke` (deploy-test) until 2026-08-27. Pointing the BASE file here
-# rather than leaving it on a decommissioned box means a bare `teploy deploy`
-# cannot quietly aim at a VM that no longer exists.
-server: 100.108.123.49
+# HOST-SPECIFIC VALUES LIVE IN A DESTINATION OVERLAY, not here. This file is
+# public; the live box's address, its sandbox hosts and its Observe endpoint
+# are in a gitignored `teploy.prod.yml` beside it, and the deploy is
+#   teploy deploy -d prod
+# teploy merges the overlay over this file (scalars replace, `env:` and
+# `volumes:` merge key by key). The placeholders below are deliberately not a
+# real host: a bare `teploy deploy` without the overlay cannot reach anything.
+# The overlay's shape (example values; docs/DEPLOY.md, "Deploying from a
+# destination overlay"):
+#
+#   server: 100.64.0.10              # the box's tailnet address
+#   bind: 100.64.0.10                # the SAME address (S-1; see the header)
+#   env:
+#     SHIP_SANDBOX_URL: http://100.64.0.11:7439,http://100.64.0.12:7439
+#     OBSERVE_ENDPOINT: http://100.64.0.10:3000
+#     SHIP_PREVIEW_TAILNET_IP: 100.64.0.11
+#     SHIP_PREVIEW_MAIN_URL: ship-preview-proof=http://100.64.0.11/
+#
+# scripts/teploy-config.test.mjs checks the bind rule on this file and on any
+# local overlay merged over it.
+server: your-server
 user: root
 ingress: host
-bind: 100.108.123.49
+bind: 127.0.0.1
 port: 7460
 platform: linux/amd64
 
@@ -179,13 +197,13 @@ env:
   # box, and src/colocation.ts refuses to start the worker if a sandbox daemon
   # ever resolves to the same machine as the forge. Comma-separate to add more
   # compute; each run is placed on the least-loaded healthy daemon.
-  # compute-2 (100.85.188.104, 3 vCPU / 7.8 GB) joined 2026-10-16 (owner
+  # compute-2 (3 vCPU / 7.8 GB) joined 2026-10-16 (owner
   # Decision 4): same daemon binary, token, gVisor runtime and egress allowlist
   # as compute-1, the same four sandbox images, ufw open only on tailscale0
   # for :7439 and from the sandbox bridge to the egress proxy :7443.
   # SHIP_SANDBOX_HOST_CPUS / _MEMORY_MB (app secrets) size every sandbox from
   # ONE host figure, so they are set to the smaller box (3 cpu).
-  SHIP_SANDBOX_URL: http://100.107.192.39:7439,http://100.85.188.104:7439
+  # SHIP_SANDBOX_URL: set in the destination overlay (host addresses).
   # A versioned tag, not the mutable `:dev` (audit S-10): built on every
   # sandbox host with `images/build.sh --acp --tag <version> go node` before
   # a deploy that names it. Since 0.7.1 the images carry no sudo.
@@ -240,7 +258,7 @@ env:
   # alerts:read (OBSERVE_SERVICE_TOKEN + OBSERVE_SITE) additionally proves
   # the connection on Settings and shows alert state on the Incidents page.
   SHIP_TELEMETRY: "1"
-  OBSERVE_ENDPOINT: http://100.108.123.49:3000
+  # OBSERVE_ENDPOINT: set in the destination overlay (host address).
   OBSERVE_SERVICE: fylun-web
   # Without a repo (here OR in per-repo evidence) the leg is OFF, by design:
   # on 2026-08-21 a worker watching fylun-web put its RED metrics on a pull
@@ -254,7 +272,7 @@ env:
   # bare repo bind-mounted read-only below, the same shape as the delivery copy.
   # SHIP_PREVIEW_TAILNET_IP is the preview TARGET's tailnet IPv4. It implies
   # base `<ip>.sslip.io` + plain HTTP + a 100.64.0.0/10 allowlist, so a preview
-  # answers at http://preview-<slug>-<hex8>.100.107.192.39.sslip.io and the
+  # answers at http://preview-<slug>-<hex8>.<ip>.sslip.io and the
   # same Host header sent to any non-tailnet address gets 403. It is app-level
   # env, so the web process gets it too — that is what lets the run page's CSP
   # frame the preview (without it the panel only links out).
@@ -267,10 +285,9 @@ env:
   # Its Caddy publishes :80 through iptables DNAT, so the allowlist sees the
   # real client address (measured 2026-09-24: tailnet 200, LAN address 403).
   SHIP_PREVIEW_DIR: /srv/ship-preview
-  SHIP_PREVIEW_TAILNET_IP: 100.107.192.39
-  # Main's URL per preview app, for the visual rung (tailnet mode cannot derive
-  # it from the preview host).
-  SHIP_PREVIEW_MAIN_URL: ship-preview-proof=http://100.107.192.39/
+  # SHIP_PREVIEW_TAILNET_IP: set in the destination overlay (host address).
+  # SHIP_PREVIEW_MAIN_URL, main's URL per preview app for the visual rung
+  # (tailnet mode cannot derive it from the preview host): in the overlay too.
 
 # Durable state for the worker's file paths (nucleus mode needs little,
 # but the image declares VOLUME /data).

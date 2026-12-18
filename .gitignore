@@ -33,3 +33,7 @@ web/.neutron/
 # hold a whole agent worktree, which one `git add -A` would commit).
 .DS_Store
 .claude/
+
+# Destination overlays with one box's addresses (teploy deploy -d prod). The
+# public teploy.yml carries placeholders; see its `server:` comment.
+teploy.prod.yml

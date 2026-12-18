@@ -3,7 +3,7 @@
 // 0.0.0.0, and Docker's DNAT runs before ufw, so the LAN reached a plain-HTTP
 // dashboard carrying the master token and session cookies.
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -54,9 +54,25 @@ for (const file of ['teploy.yml', 'teploy.example.yml']) {
   });
 }
 
+// The live box's address lives in a gitignored destination overlay
+// (teploy.prod.yml, `teploy deploy -d prod`), merged over teploy.yml. Check
+// what that merge deploys wherever an overlay is present: a later top-level
+// key wins in topLevel, as the overlay's scalars win in teploy's merge.
+test('the shipped teploy.yml names no real host; a local overlay merged over it keeps the bind rule', () => {
+  const base = readFileSync(`${root}teploy.yml`, 'utf8');
+  const cfg = topLevel(base);
+  assert.equal(tailnet(cfg.server), false, 'server: in the public teploy.yml is a placeholder; the address goes in the overlay');
+  assert.equal(cfg.bind, '127.0.0.1');
+  assert.equal(bindProblem(`${base}\nserver: 100.64.0.1\nbind: 100.64.0.1\n`), null);
+  assert.match(bindProblem(`${base}\nserver: 100.64.0.1\nbind: 100.64.0.2\n`), /not the tailnet address/);
+  for (const file of readdirSync(root).filter((f) => /^teploy\.[a-z0-9-]+\.ya?ml$/.test(f) && f !== 'teploy.example.yml')) {
+    assert.equal(bindProblem(`${base}\n${readFileSync(`${root}${file}`, 'utf8')}`), null, `teploy.yml + ${file}`);
+  }
+});
+
 test('a tailnet bind ships with the reboot-order drop-in, and the drop-in is valid shell', () => {
-  const cfg = topLevel(readFileSync(`${root}teploy.yml`, 'utf8'));
-  if (!tailnet(cfg.bind)) return;
+  // The live box binds its tailnet address (from its overlay), so the drop-in
+  // must always ship, whatever the public file's placeholder says.
   const dropIn = readFileSync(`${root}deploy/host/docker-wait-for-tailscale.conf`, 'utf8');
   assert.match(dropIn, /^After=tailscaled\.service$/m);
   assert.match(dropIn, /^Wants=tailscaled\.service$/m);
