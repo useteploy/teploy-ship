@@ -8,7 +8,13 @@ All notable changes to Teploy Ship are recorded here.
 - Previews need a teploy CLI that advertises `build-untrusted-v1` and
   `preview-egress-v1`. With an older one every preview fails with that reason;
   nothing is built or deployed. On the preview target they also need iptables,
-  Docker buildx, and root or passwordless sudo for the SSH user.
+  iproute2, the br_netfilter kernel module, and root or passwordless sudo for
+  the SSH user.
+- Upgrade every other teploy client of the preview target too: an older one
+  still starts unconfined previews, and its `teploy setup` can leave previews
+  unreachable until the next one is deployed.
+- A preview build has no registry logins, so its base images must be public.
+  One preview build runs at a time per target.
 - A preview of an app without a Dockerfile, or with `build_local`, is now
   refused, and a preview can no longer reach private services. See
   `SHIP_PREVIEW_UNISOLATED_BUILD` and `SHIP_PREVIEW_EGRESS` in DEPLOY.md.

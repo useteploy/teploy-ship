@@ -41,9 +41,12 @@ an exact value refuses the preview. The branch can set neither.
 - A git filter (`filter.<name>.smudge`) that the operator's clone defines with
   a path relative to the work tree would still run the branch's file.
 - A `local` run executor still shares the worker's uid (table below).
+- Preview builds run one at a time per target, and one that has waited 15
+  minutes for its turn fails. `SHIP_PREVIEW_TIMEOUT_MS` is also 15 minutes by
+  default and includes that wait.
 - The preview's own limits are in teploy-cli's AUDIT_OPEN.md (2026-12-18):
-  public egress is open, build steps can pull with the target's registry
-  login, nothing watches for a flushed firewall.
+  public egress is open, branches of one app share its build cache, nothing
+  watches for a flushed firewall.
 - `SHIP_PREVIEW_DESTINATION` cannot work: Ship passes `-d` to `teploy preview
   deploy|list|destroy`, which do not have the flag. Found here, not changed.
 
