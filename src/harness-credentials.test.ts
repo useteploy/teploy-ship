@@ -412,6 +412,17 @@ test("gate: NEGATIVE CONTROL — a missing credential is refused by name, before
   assert.match(out.reason, /Project settings/);
 });
 
+test("gate: S-8 — in the web process a worker-only credential (named in SHIP_WORKER_ONLY_SECRETS) counts as held", async () => {
+  const policy = await policyFile([...ZAI_ONLY]);
+  const base = { SHIP_HARNESS_CRED: "on", SHIP_MODEL_ROUTING_POLICY: policy, SHIP_MODEL_ROUTING_DESTINATIONS: "api.z.ai", ANTHROPIC_BASE_URL: "https://api.z.ai/api/anthropic" };
+  const refused = await admitHarnessCredentials({ refs: [{ id: "claude-code" }], project: null, store: undefined, env: base });
+  assert.equal(refused.ok, false, "nothing held anywhere: refused");
+  const out = await admitHarnessCredentials({ refs: [{ id: "claude-code" }], project: null, store: undefined, env: { ...base, SHIP_WORKER_ONLY_SECRETS: "ANTHROPIC_AUTH_TOKEN,SHIP_GIT_TOKEN" } });
+  assert.equal(out.ok, true, out.ok === false ? out.reason : "");
+  assert.deepEqual(out.destinations, { "claude-code": ["api.z.ai"] }, "judged on the wire the worker will dial");
+  assert.ok(!JSON.stringify(out).includes("held by the worker"), "the placeholder is judged, never recorded or delivered");
+});
+
 test("gate: a stored credential satisfies the presence requirement when the deployment env has none", async () => {
   const policy = await policyFile([...ZAI_ONLY]);
   const store = new MemoryHarnessCredentials(SEAL_ENV);

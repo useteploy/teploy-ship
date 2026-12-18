@@ -102,7 +102,7 @@ const SEAL_PREFIX = "enc:v1:";
  *                                          sharing them means either can mint
  *                                          the other's sessions.
  *   SHIP_GIT_TOKEN, AI_GATEWAY_KEY        in the worker; stripped from web by
- *                                          cli.ts WORKER_ONLY_SECRETS.
+ *                                          web-env.ts WORKER_ONLY_SECRETS.
  *   NUCLEUS_URL                            in both — and useless, because it is
  *                                          the address of the very store this
  *                                          would be protecting.

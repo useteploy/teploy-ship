@@ -737,7 +737,7 @@ completes the handshake is the **web** one. No existing per-install secret
 reaches both — `SHIP_SESSION_SECRET` and `SHIP_WEB_TOKEN` are stripped
 from every joined worker (`NOT_FOR_A_WORKER` in `src/join.ts`), the git
 and model credentials are stripped from web (`WORKER_ONLY_SECRETS` in
-`src/cli.ts`), and `NUCLEUS_URL` is the address of the very store this
+`src/web-env.ts`), and `NUCLEUS_URL` is the address of the very store this
 would protect. A key derived from any of them would work on a single box
 and encrypt the token to nobody on a joined fleet. So it stays explicit,
 and **Settings, System, Akiroo** states plainly whether the token is
@@ -1286,6 +1286,26 @@ agent gets a ```search action.
   (`/proc/<pid>/environ`), the data volume, and the store with the worker's
   credentials. Treat a no-sandbox install as operator-only (§3). Git tokens
   are picked per host (Forgejo vs GitHub).
+- **The web container's environment**: teploy injects an app's secrets into
+  every process, so the dashboard container is started with the worker's
+  forge and model credentials too. The web process keeps an *allowlist*
+  (`src/web-env.ts`): the keys the web process reads (generated from the
+  flag reference over the web app's import graph,
+  `src/web-env.generated.ts`), the non-secret harness settings, and the
+  system and PostgreSQL client variables (`PG*`: the store password rides
+  `PGPASSWORD`), minus the worker-only credentials (`SHIP_GIT_TOKEN`,
+  `SHIP_GIT_TOKENS`, `SHIP_GITHUB_TOKEN`, `SHIP_SANDBOX_TOKEN`,
+  `AI_GATEWAY_KEY`, `SHIP_EMBED_KEY` and every harness credential such as
+  `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CODEX_API_KEY`). The image's
+  entrypoint applies the same list to PID 1 before it starts node when the
+  command is `web`, so `/proc/1/environ` does not hold them either; any
+  other command, the worker included, starts with its environment
+  untouched. The names (never the values) of the removed credentials are in
+  `SHIP_WORKER_ONLY_SECRETS`, so Settings shows them as set on the worker. A
+  variable the web process needs must be one the code reads: anything else
+  set on the deployment is not passed to it. Per-process environment in
+  teploy would keep the worker secrets out of the web container entirely;
+  until then this is the boundary.
 - **Spend**: per-source daily budgets + global concurrency caps.
 
 ### Forge co-location

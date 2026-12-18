@@ -683,6 +683,23 @@ export function harnessCredentialRefusal(code: string, why: string): string {
 }
 
 /**
+ * The environment the enqueue gate judges, as the worker will hold it. The
+ * web process enqueues, and the worker-only credentials are set but kept out
+ * of its environment (S-8, web-env.ts) — their names ride
+ * SHIP_WORKER_ONLY_SECRETS. Judged without them, presence would refuse a
+ * credential the worker has, and the derived destinations could differ from
+ * the worker's own re-check. So each such name stands in with a placeholder:
+ * it is only ever judged for presence (destinations derive from base URLs,
+ * which the web process does hold), and it is never delivered — delivery
+ * is the worker's own environment or the store.
+ */
+export function withWorkerHeldCredentials(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const names = (env.SHIP_WORKER_ONLY_SECRETS ?? "").split(",").map((n) => n.trim()).filter((n) => /^[A-Z_][A-Z0-9_]*$/.test(n) && (env[n] ?? "") === "");
+  if (names.length === 0) return env;
+  return { ...env, ...Object.fromEntries(names.map((n) => [n, "(held by the worker)"])) };
+}
+
+/**
  * Admit one enqueue's external harnesses against the credential store and the
  * routing policy's data-class gate.
  *
@@ -724,7 +741,7 @@ export async function admitHarnessCredentials(args: {
   store: HarnessCredentialStore | undefined;
   env: NodeJS.ProcessEnv;
 }): Promise<HarnessCredentialAdmission> {
-  const { env } = args;
+  const env = withWorkerHeldCredentials(args.env);
   const refuse = (code: string, why: string): HarnessCredentialAdmission => ({ ok: false, code, reason: harnessCredentialRefusal(code, why) });
   let stored: HarnessCredentialBinding[] = [];
   if (args.project !== null && args.store !== undefined) {

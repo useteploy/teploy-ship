@@ -4,7 +4,26 @@ All notable changes to Teploy Ship are recorded here.
 
 ## [Unreleased]
 
+### Upgrade notes
+- The web container passes on only the environment variables Ship's web
+  process reads (plus system, proxy, TLS and `PG*` variables): a variable
+  set on the deployment for some other reason no longer reaches the
+  dashboard. The image's entrypoint is now `/app/entrypoint.sh` (it runs
+  `node /app/dist/cli.js` with the same arguments).
+- Stored harness credentials are re-sealed in a new format at worker start;
+  an older worker cannot open one a newer dashboard stored, so upgrade joined
+  workers together with the dashboard.
+
 ### Security
+- **The web container holds no worker credentials, in any process (S-8).**
+  `teploy-ship web` used to delete a denylist of names from its server's
+  environment, which missed several (`ANTHROPIC_AUTH_TOKEN`,
+  `CODEX_API_KEY`, …), while PID 1 kept the full environment. The server now
+  gets an allowlist generated from the flag reference over the web app's
+  import graph, minus the forge, sandbox, gateway and harness credentials,
+  and the image entrypoint applies it to PID 1 for `web` before node starts.
+  The worker's environment is untouched. Settings still shows the removed
+  credentials as set on the worker, and the enqueue gate counts them as held.
 - **The staging lock can no longer have two holders.** The cross-process lock
   on a worker-side git staging repository took over a crashed holder's
   lockfile by renaming it aside and linking it back when it was the wrong

@@ -58,6 +58,7 @@ import { runAgent } from "./agent.js";
 import { refusalMessage } from "./publish-policy.js";
 import { defaultApprovalPolicy, resolveApprovalPolicy } from "./approval.js";
 import { secretEnvNames } from "./guard.js";
+import { webChildEnv } from "./web-env.js";
 import { shipVersion } from "./version.js";
 import { withDirectCredentialCheck } from "./model-credential.js";
 import { durableAgent, durableRecoveryInput, repoKeyOf, sandboxProvider } from "./durable.js";
@@ -2438,28 +2439,6 @@ async function workerCommand(rest: string[]): Promise<void> {
   process.on("SIGTERM", () => shutdown("SIGTERM"));
 }
 
-/**
- * Credentials the WEB process never legitimately uses.
- *
- * teploy secrets are app-scoped, so a deploy injects every secret into both
- * containers — which handed the dashboard the git deploy token and the model
- * key, and made any web-route bug a repository and provider credential
- * exposure. The web surface renders pages and verifies webhook signatures; it
- * never clones, never pushes, and never calls a model (the worker does all
- * three). Removing them from the child's environment is least privilege Ship
- * can enforce on its own, without waiting for per-process secret scoping.
- */
-const WORKER_ONLY_SECRETS = [
-  "SHIP_GIT_TOKEN",
-  "SHIP_GITHUB_TOKEN",
-  "SHIP_GIT_TOKENS",
-  "SHIP_SANDBOX_TOKEN",
-  "AI_GATEWAY_KEY",
-  "ANTHROPIC_API_KEY",
-  "OPENAI_API_KEY",
-  "SHIP_EMBED_KEY",
-];
-
 async function webCommand(rest: string[]): Promise<void> {
   const args = parseArgs(rest);
   const config = loadConfig();
@@ -2482,12 +2461,10 @@ async function webCommand(rest: string[]): Promise<void> {
     fail(error instanceof Error ? error.message : String(error));
   }
   const webDir = join(dirname(fileURLToPath(import.meta.url)), "..", "web");
-  const dropped = WORKER_ONLY_SECRETS.filter((name) => process.env[name] !== undefined && process.env[name] !== "");
   if (!existsSync(join(webDir, "package.json"))) fail(`web app not found at ${webDir}`);
 
   const storeKind = (args.flags.store as string) ?? config.store ?? "file";
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
+  const overrides: Record<string, string> = {
     SHIP_WEB_TOKEN: token,
     SHIP_STORE: storeKind,
     ...(args.flags.port !== undefined ? { SHIP_WEB_PORT: String(args.flags.port) } : {}),
@@ -2496,18 +2473,16 @@ async function webCommand(rest: string[]): Promise<void> {
   if (storeKind !== "file") {
     const url = (args.flags["nucleus-url"] as string) ?? process.env.NUCLEUS_URL ?? config.nucleusUrl;
     if (url === undefined || url === "") fail(`--store ${storeKind} needs --nucleus-url, NUCLEUS_URL, or nucleusUrl in config`);
-    env.NUCLEUS_URL = url;
+    overrides.NUCLEUS_URL = url;
   }
-  // Strip what the dashboard has no business holding.
-  for (const name of WORKER_ONLY_SECRETS) delete env[name];
-  if (dropped.length > 0) {
-    // Pass the NAMES (never the values) so the settings page can still report
-    // them accurately. Without this it reads a dropped variable as absent and
-    // tells the operator a configured credential is missing — sending them off
-    // to re-set something that was never wrong.
-    env.SHIP_WORKER_ONLY_SECRETS = dropped.join(",");
-    process.stderr.write(dim(`dropping worker-only secrets from the web process: ${dropped.join(", ")}\n`));
-  }
+  // The server gets an allowlist, not the whole environment (S-8,
+  // src/web-env.ts). The names (never the values) of the worker-only
+  // credentials it does not get ride SHIP_WORKER_ONLY_SECRETS, so Settings
+  // and the enqueue gate report them as scoped to the worker, not missing.
+  const { env, dropped, reported } = webChildEnv(process.env, overrides);
+  if (reported.length > 0) process.stderr.write(dim(`worker-only secrets kept out of the web process: ${reported.join(", ")}\n`));
+  const others = dropped.filter((name) => !reported.includes(name));
+  if (others.length > 0) process.stderr.write(dim(`not passed to the web server (not on its allowlist): ${others.join(", ")}\n`));
 
   // The web app is a Neutron TS app living in web/; dev serves via Vite,
   // otherwise the production preview server runs the built output.

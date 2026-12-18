@@ -174,6 +174,17 @@ RUN npm ci --omit=dev --no-audit --no-fund
 COPY patches/@neutron-build__agents.patch /tmp/agents.patch
 RUN cd node_modules/@neutron-build/agents && git apply /tmp/agents.patch && rm /tmp/agents.patch
 
+# The entrypoint (audit 2026-12, S-8): generated here, from the same
+# allowlist `teploy-ship web` applies to its server (src/web-env.ts). For the
+# `web` command it unsets every variable the web process does not read before
+# exec'ing node, so PID 1's environment block (/proc/1/environ, readable by
+# every process in the container) no longer holds the worker's secrets. Any
+# other command — `worker` above all — starts with its environment untouched.
+RUN node dist/web-env.js --entrypoint > /app/entrypoint.sh \
+  && chmod 0755 /app/entrypoint.sh \
+  && sh -n /app/entrypoint.sh \
+  && grep -q '^exec node /app/dist/cli.js "\$@"$' /app/entrypoint.sh
+
 # web app runtime (the web command spawns `pnpm exec neutron-ts preview` here)
 COPY deploy/package.web.json web/package.json
 COPY deploy/package-lock.web.json web/package-lock.json
@@ -212,5 +223,5 @@ VOLUME /data
 RUN mkdir -p /data && chown -R node:node /app /data
 USER node
 
-ENTRYPOINT ["node", "/app/dist/cli.js"]
+ENTRYPOINT ["/app/entrypoint.sh"]
 CMD ["web"]
