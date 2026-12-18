@@ -17,8 +17,10 @@
  *
  *   fetch  the worker fetches into staging, writes a bundle of exactly what
  *          the workspace lacks (its own ref tips are the bundle's exclusions),
- *          `putFile`s it with the staging's shallow boundary, and the
- *          workspace runs a credential-free `git fetch <bundle>`. The ref the
+ *          `putFile`s it in parts (the sandbox daemon takes 64 MiB a file)
+ *          with the staging's shallow boundary, the workspace reassembles it
+ *          and checks its sha256, and runs a credential-free
+ *          `git fetch <bundle>`. The ref the
  *          workspace ends up with is checked against the sha the worker
  *          fetched; the worker's sha is what the caller gets back.
  *   push   the workspace (credential-free) bundles `<sha> --not <every tip
@@ -74,6 +76,15 @@ export function bundleMaxBytes(env: NodeJS.ProcessEnv = process.env): number {
   const n = Number(env.SHIP_GIT_BUNDLE_MAX_BYTES);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : 256 * 1024 * 1024;
 }
+
+/**
+ * The sandbox daemon (teploy-sandbox) refuses a single file upload over
+ * 64 MiB: its `PUT /v1/runs/<id>/files/<path>` reads the body through a
+ * 64 MiB `MaxBytesReader`, and answers with a bare `write file:` error.
+ */
+export const SANDBOX_UPLOAD_MAX_BYTES = 64 * 1024 * 1024;
+/** A bundle goes to the workspace in parts of at most this many bytes, well under the daemon's limit. */
+export const UPLOAD_PART_BYTES = 32 * 1024 * 1024;
 
 /** Where the staging repositories live. SHIP_GIT_STAGING_DIR overrides `<state>/git-staging`. */
 export function stagingRoot(env: NodeJS.ProcessEnv = process.env): string {
@@ -165,6 +176,9 @@ function failed(what: string, result: Run): Error {
 }
 
 const locks = new Map<string, Promise<unknown>>();
+
+/** History depth of the staging repository's first clone and of every fetch into it. */
+export const STAGING_DEPTH = 50;
 
 /** One operation at a time per staging repository — in this process and across processes: shallow and ref updates must not interleave. */
 async function withLock<T>(key: string, work: () => Promise<T>): Promise<T> {
@@ -260,7 +274,12 @@ export async function maintainStaging(dir: string, root: string, now = Date.now(
   return dropped;
 }
 
-/** The staging repository for a remote: created on first use by a depth-1 credentialed clone (which also sets its object format). */
+/**
+ * The staging repository for a remote: created on first use by a credentialed
+ * clone (which also sets its object format) at the same depth every later
+ * fetch uses. `--no-local` makes a local-path remote (tests) take the same
+ * transport, and so the same shallow boundary, as a forge does.
+ */
 async function staging(remote: RepoRef, token: string): Promise<{ dir: string; root: string }> {
   const root = stagingRoot();
   const dir = join(root, createHash("sha256").update(remote.cloneUrl).digest("hex").slice(0, 32));
@@ -272,7 +291,7 @@ async function staging(remote: RepoRef, token: string): Promise<{ dir: string; r
       const fresh = join(root, `.new-${basename(dir)}-${randomUUID()}`);
       await mkdir(fresh, { recursive: true, mode: 0o700 });
       try {
-        const cloned = await stagingCredentialed(fresh, root, remote, token, 'ship_git_clone clone --no-checkout --depth 1 "$SHIP_GIT_URL" . 2>&1');
+        const cloned = await stagingCredentialed(fresh, root, remote, token, `ship_git_clone clone --no-checkout --no-local --depth ${STAGING_DEPTH} "$SHIP_GIT_URL" . 2>&1`);
         if (cloned.code !== 0) throw failed("clone into the worker's staging repository", cloned);
         for (const [key, value] of [["gc.auto", "0"], ["core.hooksPath", "/dev/null"], ["transfer.fsckObjects", "true"]]) {
           await stagingGit(fresh, root, ["config", key!, value!]);
@@ -408,6 +427,28 @@ export async function pullBounded(executor: AgentExecutor, path: string, max: nu
   }
 }
 
+/**
+ * `putFile`, with the executor's refusal spelled out: the status and words
+ * the sandbox daemon answered with (its own message for an oversized upload
+ * is a bare `write file:`), and the per-file limit that is the usual cause.
+ */
+async function putWorkspaceFile(executor: AgentExecutor, path: string, data: Uint8Array | string, what: string): Promise<void> {
+  try {
+    await executor.putFile(path, data);
+  } catch (e) {
+    const status = (e as { problem?: { status?: unknown } }).problem?.status;
+    const detail = (e instanceof Error ? e.message : String(e)).trim();
+    const size = typeof data === "string" ? Buffer.byteLength(data) : data.byteLength;
+    throw new Error(
+      `git step failed: the executor refused to write ${what} (${size} bytes) into the workspace` +
+        (typeof status === "number" ? ` (status ${status})` : "") +
+        `: ${detail === "" || /:$/.test(detail) ? `${detail} (no reason given)`.trim() : detail}. ` +
+        `The sandbox daemon accepts at most ${SANDBOX_UPLOAD_MAX_BYTES} bytes (64 MiB) per file upload; Ship sends bundles in parts of at most ${UPLOAD_PART_BYTES} bytes.`,
+      { cause: e },
+    );
+  }
+}
+
 async function wsExec(executor: AgentExecutor, command: string, timeoutMs = 300_000): Promise<Run> {
   const result = await executor.exec(command, { timeoutMs });
   return { code: result.timedOut === true ? 124 : result.exitCode, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
@@ -437,10 +478,10 @@ export async function outsideFetch(
   remote: RepoRef,
   token: string,
   specs: FetchSpec[],
-  options: { depth?: number; bestEffort?: boolean } = {},
+  options: { depth?: number; bestEffort?: boolean; /** Tests only: the upload part size (default UPLOAD_PART_BYTES). */ uploadPartBytes?: number } = {},
 ): Promise<Array<string | undefined>> {
   for (const spec of specs) checkSpec(spec);
-  const depth = options.depth ?? 50;
+  const depth = options.depth ?? STAGING_DEPTH;
   const { dir, root } = await staging(remote, token);
   const id = randomUUID();
   const prepared = await withLock(dir, async () => {
@@ -490,9 +531,24 @@ export async function outsideFetch(
   if (prepared.bundle !== null) {
     const bundlePath = `${TRANSFER_DIR}/${id}.bundle`;
     const shallowPath = `${TRANSFER_DIR}/${id}.shallow`;
+    // The bundle goes over in parts: one putFile is capped by the sandbox
+    // daemon (SANDBOX_UPLOAD_MAX_BYTES), far below SHIP_GIT_BUNDLE_MAX_BYTES.
+    // The workspace concatenates them and checks the sha256 the worker took.
+    const bytes = prepared.bundle.bytes;
+    const partBytes = Math.max(1, Math.floor(options.uploadPartBytes ?? UPLOAD_PART_BYTES));
+    const count = Math.max(1, Math.ceil(bytes.byteLength / partBytes));
+    const parts = Array.from({ length: count }, (_, i) => `${TRANSFER_DIR}/${id}.part${String(i).padStart(4, "0")}`);
+    const digest = createHash("sha256").update(bytes).digest("hex");
     await wsExec(executor, `mkdir -p ${TRANSFER_DIR}`, 60_000);
-    await executor.putFile(bundlePath, prepared.bundle.bytes);
-    await executor.putFile(shallowPath, prepared.shallow === "" ? "" : `${prepared.shallow}\n`);
+    try {
+      for (let i = 0; i < count; i++) {
+        await putWorkspaceFile(executor, parts[i]!, bytes.subarray(i * partBytes, (i + 1) * partBytes), `bundle part ${i + 1} of ${count}`);
+      }
+      await putWorkspaceFile(executor, shallowPath, prepared.shallow === "" ? "" : `${prepared.shallow}\n`, "the shallow boundary");
+    } catch (e) {
+      await wsExec(executor, `rm -f ${TRANSFER_DIR}/${id}.*`, 60_000).catch(() => undefined);
+      throw e;
+    }
     const bySha = new Map(prepared.bundle.refs.map((r) => [r.sha, r.ref]));
     specs.forEach((spec, i) => {
       const sha = shas[i];
@@ -506,6 +562,10 @@ export async function outsideFetch(
       .filter((x): x is { spec: FetchSpec; sha: string } => x.sha !== undefined && !bySha.has(x.sha))
       .map(({ spec, sha }) => `git update-ref ${spec.to} ${sha}`);
     const script = [
+      `cat ${parts.join(" ")} > ${bundlePath} || { rm -f ${TRANSFER_DIR}/${id}.*; exit 1; }`,
+      `rm -f ${parts.join(" ")}`,
+      `_ship_sum=$( { sha256sum ${bundlePath} || shasum -a 256 ${bundlePath} || openssl dgst -sha256 -r ${bundlePath}; } 2>/dev/null | head -n 1 | cut -d' ' -f1)`,
+      `[ "$_ship_sum" = ${digest} ] || { echo "ship: the reassembled bundle (${bytes.byteLength} bytes in ${count} parts) has sha256 \${_ship_sum:-unknown}, not ${digest}" >&2; rm -f ${TRANSFER_DIR}/${id}.*; exit 1; }`,
       // Shallow entries only for commits the workspace does not have yet.
       `while read -r s; do [ -n "$s" ] || continue; git cat-file -e "$s" 2>/dev/null || echo "$s" >> .git/shallow; done < ${shallowPath}`,
       `git fetch --no-tags --no-write-fetch-head -q ${bundlePath} ${refspecs.map((r) => shellQuote(r)).join(" ")} 2>&1 || { rc=$?; rm -f ${TRANSFER_DIR}/${id}.*; exit $rc; }`,
@@ -555,7 +615,7 @@ export async function outsideClone(executor: AgentExecutor, remote: RepoRef, tok
     120_000,
   );
   if (init.code !== 0) throw failed("initialise the workspace repository", init);
-  await outsideFetch(executor, remote, token, [{ from: `refs/heads/${branch}`, to: `refs/remotes/origin/${branch}` }], { depth: 50 });
+  await outsideFetch(executor, remote, token, [{ from: `refs/heads/${branch}`, to: `refs/remotes/origin/${branch}` }], { depth: STAGING_DEPTH });
   const checkout = await wsExec(
     executor,
     `git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/${branch} && git checkout -q -B ${branch} refs/remotes/origin/${branch} && git branch -q --set-upstream-to=origin/${branch} ${branch} 2>/dev/null; git rev-parse --abbrev-ref HEAD`,
@@ -587,7 +647,7 @@ export async function outsidePush(
   const { present, tips } = await withLock(dir, async () => {
     const bases = [...new Set(options.bases ?? [])].map((b) => checkRef("base", `refs/heads/${b}`, REMOTE_REF));
     if (bases.length > 0) {
-      await fetchIntoStaging(dir, root, remote, token, bases.map((from) => ({ from, to: "refs/ship-unused" })), 50, true).catch(() => undefined);
+      await fetchIntoStaging(dir, root, remote, token, bases.map((from) => ({ from, to: "refs/ship-unused" })), STAGING_DEPTH, true).catch(() => undefined);
     }
     const present = (await stagingHas(dir, root, [options.sha])).has(options.sha);
     const tips = await stagingTips(dir, root);
@@ -607,7 +667,7 @@ export async function outsidePush(
     const bundlePath = `${TRANSFER_DIR}/${id}.bundle`;
     const notPath = `${TRANSFER_DIR}/${id}.not`;
     await wsExec(executor, `mkdir -p ${TRANSFER_DIR}`, 60_000);
-    await executor.putFile(notPath, tips.length > 0 ? `${tips.join("\n")}\n` : "");
+    await putWorkspaceFile(executor, notPath, tips.length > 0 ? `${tips.join("\n")}\n` : "", "the staging tips");
     const made = await wsExec(
       executor,
       [
