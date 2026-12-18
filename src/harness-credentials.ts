@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { readJsonFile, updateJsonFile } from "./file-store.js";
 import { stateDir } from "./run-store.js";
 import { upsertByKey } from "./upsert.js";
-import { seal, unseal, sealingStatus } from "./runtime-config.js";
+import { sealBound, sealFormat, sealingStatus, unsealBound } from "./runtime-config.js";
 import { HARNESS_VERSIONS, NATIVE_HARNESS_ID } from "./harness.js";
 import { externalHarnessConfig, gatedForwardedUrlNames, opencodeConfigDestinations, permittedForwardAdditions, providerEgressAllow, refusedForwardNames } from "./harness-external.js";
 import { loadRoutingPolicy } from "./model-routing-policy.js";
@@ -175,6 +175,17 @@ export interface HarnessCredentialStore {
   bindings(project: string): Promise<HarnessCredentialBinding[]>;
   /** One binding's value, or undefined when the binding does not exist. */
   resolve(project: string, profile: string, envName: string): Promise<{ value: string; version: number } | undefined>;
+  /**
+   * Re-seal every row still in the pre-S-11 format (v1: SHA-256 key, no
+   * AAD) as v2. Run once at worker start; reads open both formats meanwhile.
+   */
+  resealLegacy(): Promise<ResealReport>;
+}
+
+/** What a resealLegacy pass did. `failed` rows could not be opened (a rotated key) and were left as they are. */
+export interface ResealReport {
+  resealed: number;
+  failed: number;
 }
 
 /**
@@ -187,6 +198,27 @@ export interface HarnessCredentialStore {
 function bindingKey(project: string, profile: string, envName: string): string {
   const raw = `${project.length}:${project}${profile.length}:${profile}${envName}`;
   return createHash("sha256").update(raw).digest("hex");
+}
+
+/**
+ * The additional authenticated data a row's value is sealed with (S-11): the
+ * row's id — its binding key — and its version. A sealed value moved onto
+ * another binding, or an older version's value written back over a newer
+ * row, fails to open rather than delivering the wrong credential.
+ */
+function rowAad(who: { project: string; profile: string; envName: string }, version: number): string {
+  return `ship_harness_credentials\0${bindingKey(who.project, who.profile, who.envName)}\0${version}`;
+}
+
+/** A live row's value, opened (v2 against its own id; a legacy v1 row opens too). */
+function openRow(row: StoredRow, env: NodeJS.ProcessEnv): string {
+  return unsealBound(row.value!, rowAad(row.who!, row.version), env);
+}
+
+/** The row with a legacy (v1) value re-sealed as v2; the same row when there is nothing to do. Throws when it cannot be opened. */
+function resealedRow(row: StoredRow, env: NodeJS.ProcessEnv): StoredRow {
+  if (!liveRow(row) || sealFormat(row.value!) !== "v1") return row;
+  return { ...row, value: sealBound(openRow(row, env), rowAad(row.who!, row.version), env) };
 }
 
 /** Refuse a binding the delivery path could not act on, at the only write site. */
@@ -258,14 +290,16 @@ function nextBindingRow(
       "storing a harness credential requires encryption at rest: SHIP_CONFIG_KEY is not set on this process. Set the SAME value on the dashboard host and on every worker (teploy-ship join carries it), then store the credential again.",
     );
   }
+  // A version is never reused, so a recorded reference always names exactly
+  // one store event and a replay can tell "same binding" from "rewritten".
+  const version = (prior?.version ?? 0) + 1;
+  const who = { project: args.project, profile: args.profile, envName: args.envName };
   return {
-    value: seal(value, env),
-    // A version is never reused, so a recorded reference always names exactly
-    // one store event and a replay can tell "same binding" from "rewritten".
-    version: (prior?.version ?? 0) + 1,
+    value: sealBound(value, rowAad(who, version), env),
+    version,
     setAt: new Date().toISOString(),
     ...(args.actor !== "" ? { setBy: args.actor } : {}),
-    who: { project: args.project, profile: args.profile, envName: args.envName },
+    who,
   };
 }
 
@@ -328,13 +362,34 @@ export class FileHarnessCredentials implements HarnessCredentialStore {
 
   async bindings(project: string): Promise<HarnessCredentialBinding[]> {
     const rows = rowsOfProject(await this.#rows(), project);
-    return rows.map((row) => ({ ...toPresence(row), value: unseal(row.value!, this.#env) }));
+    return rows.map((row) => ({ ...toPresence(row), value: openRow(row, this.#env) }));
   }
 
   async resolve(project: string, profile: string, envName: string): Promise<{ value: string; version: number } | undefined> {
     const row = (await this.#rows())[bindingKey(project, profile, envName)];
     if (row === undefined || !liveRow(row)) return undefined;
-    return { value: unseal(row.value!, this.#env), version: row.version };
+    return { value: openRow(row, this.#env), version: row.version };
+  }
+
+  async resealLegacy(): Promise<ResealReport> {
+    const report: ResealReport = { resealed: 0, failed: 0 };
+    if (!sealingStatus(this.#env).sealed) return report;
+    await updateJsonFile<Record<string, StoredRow>>(this.#path, {}, (all) => {
+      const next = { ...all };
+      for (const [key, row] of Object.entries(all)) {
+        try {
+          const resealed = resealedRow(row, this.#env);
+          if (resealed !== row) {
+            next[key] = resealed;
+            report.resealed++;
+          }
+        } catch {
+          report.failed++;
+        }
+      }
+      return report.resealed > 0 ? next : all;
+    });
+    return report;
   }
 }
 
@@ -448,14 +503,37 @@ export class NucleusHarnessCredentials implements HarnessCredentialStore {
       const y = b.who!;
       return x.profile === y.profile ? (x.envName < y.envName ? -1 : 1) : x.profile < y.profile ? -1 : 1;
     });
-    return rows.map((row) => ({ ...toPresence(row), value: unseal(row.value!, this.#env) }));
+    return rows.map((row) => ({ ...toPresence(row), value: openRow(row, this.#env) }));
   }
 
   async resolve(project: string, profile: string, envName: string): Promise<{ value: string; version: number } | undefined> {
     await this.#ensure();
     const row = await this.#docOf(bindingKey(project, profile, envName));
     if (row === undefined || !liveRow(row)) return undefined;
-    return { value: unseal(row.value!, this.#env), version: row.version };
+    return { value: openRow(row, this.#env), version: row.version };
+  }
+
+  async resealLegacy(): Promise<ResealReport> {
+    const report: ResealReport = { resealed: 0, failed: 0 };
+    if (!sealingStatus(this.#env).sealed) return report;
+    await this.#ensure();
+    for (const r of await this.#db.query("SELECT binding, doc FROM ship_harness_credentials")) {
+      const doc = String(r.doc);
+      const row = JSON.parse(doc) as StoredRow;
+      let resealed: StoredRow;
+      try {
+        resealed = resealedRow(row, this.#env);
+      } catch {
+        report.failed++;
+        continue;
+      }
+      if (resealed === row) continue;
+      // Compare-and-set on the whole doc: a set or clear that landed since
+      // the read wrote a v2 row (or a tombstone) and must not be overwritten.
+      await this.#db.query("UPDATE ship_harness_credentials SET doc = $1 WHERE binding = $2 AND doc = $3", [JSON.stringify(resealed), String(r.binding), doc]);
+      report.resealed++;
+    }
+    return report;
   }
 }
 
@@ -486,13 +564,30 @@ export class MemoryHarnessCredentials implements HarnessCredentialStore {
   }
 
   async bindings(project: string): Promise<HarnessCredentialBinding[]> {
-    return rowsOfProject(Object.fromEntries(this.#rows), project).map((row) => ({ ...toPresence(row), value: unseal(row.value!, this.env) }));
+    return rowsOfProject(Object.fromEntries(this.#rows), project).map((row) => ({ ...toPresence(row), value: openRow(row, this.env) }));
   }
 
   async resolve(project: string, profile: string, envName: string): Promise<{ value: string; version: number } | undefined> {
     const row = this.#rows.get(bindingKey(project, profile, envName));
     if (row === undefined || !liveRow(row)) return undefined;
-    return { value: unseal(row.value!, this.env), version: row.version };
+    return { value: openRow(row, this.env), version: row.version };
+  }
+
+  async resealLegacy(): Promise<ResealReport> {
+    const report: ResealReport = { resealed: 0, failed: 0 };
+    if (!sealingStatus(this.env).sealed) return report;
+    for (const [key, row] of this.#rows) {
+      try {
+        const resealed = resealedRow(row, this.env);
+        if (resealed !== row) {
+          this.#rows.set(key, resealed);
+          report.resealed++;
+        }
+      } catch {
+        report.failed++;
+      }
+    }
+    return report;
   }
 }
 
@@ -588,6 +683,23 @@ export function harnessCredentialRefusal(code: string, why: string): string {
 }
 
 /**
+ * The environment the enqueue gate judges, as the worker will hold it. The
+ * web process enqueues, and the worker-only credentials are set but kept out
+ * of its environment (S-8, web-env.ts) — their names ride
+ * SHIP_WORKER_ONLY_SECRETS. Judged without them, presence would refuse a
+ * credential the worker has, and the derived destinations could differ from
+ * the worker's own re-check. So each such name stands in with a placeholder:
+ * it is only ever judged for presence (destinations derive from base URLs,
+ * which the web process does hold), and it is never delivered — delivery
+ * is the worker's own environment or the store.
+ */
+export function withWorkerHeldCredentials(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const names = (env.SHIP_WORKER_ONLY_SECRETS ?? "").split(",").map((n) => n.trim()).filter((n) => /^[A-Z_][A-Z0-9_]*$/.test(n) && (env[n] ?? "") === "");
+  if (names.length === 0) return env;
+  return { ...env, ...Object.fromEntries(names.map((n) => [n, "(held by the worker)"])) };
+}
+
+/**
  * Admit one enqueue's external harnesses against the credential store and the
  * routing policy's data-class gate.
  *
@@ -629,7 +741,7 @@ export async function admitHarnessCredentials(args: {
   store: HarnessCredentialStore | undefined;
   env: NodeJS.ProcessEnv;
 }): Promise<HarnessCredentialAdmission> {
-  const { env } = args;
+  const env = withWorkerHeldCredentials(args.env);
   const refuse = (code: string, why: string): HarnessCredentialAdmission => ({ ok: false, code, reason: harnessCredentialRefusal(code, why) });
   let stored: HarnessCredentialBinding[] = [];
   if (args.project !== null && args.store !== undefined) {

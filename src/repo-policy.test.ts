@@ -5,6 +5,8 @@ import {
   RepoNotAllowedError,
   assertRepoAllowed,
   credentialFor,
+  credentialForOrigin,
+  forgeOrigins,
   credentialWarnings,
   effectiveAllowlist,
   isAllowed,
@@ -257,4 +259,21 @@ test("S-5: a malformed binding fails closed — the token is bound to nothing, n
 test("S-5: policyFromEnv carries SHIP_GIT_TOKEN_ORIGIN", () => {
   assert.deepEqual(policyFromEnv({ SHIP_GIT_TOKEN: "t", SHIP_GIT_TOKEN_ORIGIN: FORGE }), { gitToken: "t", gitTokenOrigin: FORGE });
   assert.equal("gitTokenOrigin" in policyFromEnv({ SHIP_GIT_TOKEN: "t" }), false);
+});
+
+test("forgeOrigins and credentialForOrigin: every forge a credential may reach, and what it would be sent", () => {
+  const config = {
+    allowlist: "https://github.com/acme",
+    originTokens: '{"http://forge.example:3000":"per-origin"}',
+    gitToken: "generic",
+    gitTokenOrigin: "https://git.example",
+    githubToken: "gh",
+  };
+  assert.deepEqual(forgeOrigins(config).sort(), ["http://forge.example:3000", "https://git.example", "https://github.com"]);
+  assert.equal(credentialForOrigin("http://forge.example:3000", config), "per-origin");
+  assert.equal(credentialForOrigin("https://github.com", config), "gh");
+  assert.equal(credentialForOrigin("https://git.example", config), "generic");
+  assert.equal(credentialForOrigin("https://other.example", config), "", "bound elsewhere: nothing");
+  assert.equal(credentialForOrigin("https://other.example", { gitToken: "generic" }), "generic", "unbound: everywhere, as before");
+  assert.equal(credentialForOrigin("https://git.example", { gitToken: "generic", gitTokenOrigin: "not an origin/path" }), "", "malformed binding: nowhere");
 });

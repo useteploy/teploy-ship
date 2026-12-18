@@ -7,7 +7,8 @@ import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import {
   scanFlags, renderFlags, parseFlagsDoc, descriptionsFromDeploy,
-  mergeDescriptions, checkFlags, defaultFromContext, acceptedFromContext
+  mergeDescriptions, checkFlags, defaultFromContext, acceptedFromContext,
+  webProcessFiles, webProcessKeys
 } from './flag-reference.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -256,4 +257,38 @@ test('negative control: the scanner does not read its own documentation', () => 
   const keys = scanKeys(repo);
   assert.ok(!keys.includes('KEY'), 'the header comment mentioning process.env.KEY is not a flag');
   assert.ok(!keys.includes('SHIP_<...>'), 'the header comment mentioning the SHIP_${...} shape is not a flag');
+});
+
+test('web process keys (S-8): web/src, the package code it imports, literals in web/src; never worker-only files', () => {
+  const root = fixtureRoot();
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'teploy-ship', exports: { './runtime': { import: './dist/runtime.js' } } }));
+  writeFileSync(join(root, 'src', 'runtime.ts'), 'import { deep } from "./deep.js";\nexport const r = process.env.SHIP_VIA_ENTRY;\n');
+  writeFileSync(join(root, 'src', 'deep.ts'), 'export const deep = process.env.SHIP_TRANSITIVE;\n');
+  writeFileSync(join(root, 'src', 'reached.ts'), 'export const x = process.env.SHIP_VIA_DIST;\n');
+  writeFileSync(join(root, 'src', 'worker-only.ts'), 'export const y = process.env.SHIP_WORKER_ONLY_READ;\n');
+  writeFileSync(join(root, 'web', 'src', 'routes', 'uses.tsx'), [
+    'import { r } from "teploy-ship/runtime";',
+    'import { x } from "../../../dist/reached.js";',
+    'const table = [["Nav", "TEPLOY_NAV_THING_URL"]];',
+    'export const z = process.env[`SHIP_WEBPAT_${r}`];',
+  ].join('\n'));
+  const files = webProcessFiles(root);
+  assert.ok(files.includes('src/runtime.ts') && files.includes('src/deep.ts') && files.includes('src/reached.ts'), files.join(','));
+  assert.ok(!files.includes('src/worker-only.ts') && !files.includes('src/a.ts'));
+  const keys = webProcessKeys(root);
+  for (const k of ['SHIP_VIA_ENTRY', 'SHIP_TRANSITIVE', 'SHIP_VIA_DIST', 'TEPLOY_NAV_THING_URL', 'SHIP_WEB_ONLY', 'SHIP_BOTH_SIDES']) assert.ok(keys.names.includes(k), k);
+  assert.ok(!keys.names.includes('SHIP_WORKER_ONLY_READ') && !keys.names.includes('SHIP_DIRECT'));
+  assert.deepEqual(keys.prefixes, ['SHIP_WEBPAT_']);
+
+  // The generated module is part of --check: drift fails CI.
+  const doc = join(root, 'docs', 'FLAGS.md');
+  const run = args => spawnSync(process.execPath, [SCRIPT, ...args, '--root', root, '--doc', doc], { encoding: 'utf8' });
+  assert.equal(run([]).status, 0);
+  assert.match(readFileSync(join(root, 'src', 'web-env.generated.ts'), 'utf8'), /"SHIP_VIA_DIST"/);
+  assert.equal(run(['--check']).status, 0);
+  writeFileSync(join(root, 'src', 'deep.ts'), 'export const deep = process.env.SHIP_TRANSITIVE ?? process.env.SHIP_NEW_WEB_READ;\n');
+  const drift = run(['--check']);
+  assert.equal(drift.status, 1);
+  assert.match(drift.stderr, /FAIL \[web-env\]/);
+  rmSync(root, { recursive: true, force: true });
 });

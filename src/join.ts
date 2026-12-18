@@ -73,6 +73,7 @@ import { parseSandboxUrls } from "./sandbox-pool.js";
 import { detectForgeColocation, colocationRefusal, colocationOverridden } from "./colocation.js";
 import type { ColocationResult, SandboxProbe } from "./colocation.js";
 import { engineOf } from "./install-doctor.js";
+import { credentialForOrigin, forgeOrigins, parseCredentialOrigin, policyFromEnv } from "./repo-policy.js";
 
 /** The shared stores a worker can claim runs from. */
 export type JoinStore = "nucleus" | "postgres";
@@ -618,23 +619,36 @@ export async function runJoinChecks(deps: CheckDeps): Promise<JoinCheck[]> {
   // 6. The forge, with the credential a run will actually present. A token that
   //    is merely PRESENT is not a token that works, and "works" is what the
   //    first run needs.
-  const origins = allowlistOrigins(env.SHIP_REPO_ALLOWLIST);
+  //    The forges are the worker's own list (forgeOrigins): the allowlist's
+  //    origins plus every origin a credential is configured for
+  //    (SHIP_GIT_TOKENS, SHIP_GIT_TOKEN_ORIGIN) — not the allowlist alone,
+  //    which told a deployment naming its forges through the token settings
+  //    that there was nothing to check. The token is the one a run would
+  //    present there (credentialForOrigin), binding included.
+  const policy = policyFromEnv(env);
+  const origins = forgeOrigins(policy);
   if (origins.length === 0) {
     checks.push({
       name: "forge",
       what: "the forge accepts this box's deploy token",
       status: "warn",
-      detail: "SHIP_REPO_ALLOWLIST is empty, so there is no forge to check and every repo URL is refused until a project is added",
+      detail:
+        "no forge is named (SHIP_REPO_ALLOWLIST, SHIP_GIT_TOKENS and SHIP_GIT_TOKEN_ORIGIN are all empty), so there is no forge to check and every repo URL is refused until a project is added",
       fix: "pass --allow http://<forge>/<owner>,https://github.com/<owner>",
     });
   } else {
     for (const origin of origins) {
       const what = `${origin} accepts this box's deploy token`;
       const github = /(^|\.)github\.com$/.test(new URL(origin).hostname);
-      const token = (github ? env.SHIP_GITHUB_TOKEN : env.SHIP_GIT_TOKEN) ?? env.SHIP_GIT_TOKEN ?? "";
+      const token = credentialForOrigin(origin, policy);
       const probeUrl = github ? "https://api.github.com/user" : `${origin}/api/v1/user`;
       if (token === "") {
-        checks.push({ name: `forge:${origin}`, what, status: "fail", detail: `no token configured for ${origin}`, fix: github ? "pass --github-token" : "pass --git-token" });
+        const bound = parseCredentialOrigin(policy.gitTokenOrigin);
+        const detail =
+          (env.SHIP_GIT_TOKEN ?? "") !== "" && bound !== undefined
+            ? `no token configured for ${origin} (SHIP_GIT_TOKEN is bound to ${bound ?? "nothing: SHIP_GIT_TOKEN_ORIGIN is malformed"})`
+            : `no token configured for ${origin}`;
+        checks.push({ name: `forge:${origin}`, what, status: "fail", detail, fix: github ? "pass --github-token" : "pass --git-token, or name this origin in SHIP_GIT_TOKENS" });
         continue;
       }
       try {

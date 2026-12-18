@@ -4,10 +4,52 @@ All notable changes to Teploy Ship are recorded here.
 
 ## [Unreleased]
 
+### Upgrade notes
+- The web container passes on only the environment variables Ship's web
+  process reads (plus system, proxy, TLS and `PG*` variables): a variable
+  set on the deployment for some other reason no longer reaches the
+  dashboard. The image's entrypoint is now `/app/entrypoint.sh` (it runs
+  `node /app/dist/cli.js` with the same arguments).
+- Stored harness credentials are re-sealed in a new format at worker start;
+  an older worker cannot open one a newer dashboard stored, so upgrade joined
+  workers together with the dashboard.
+
 ### Security
+- **The web container holds no worker credentials, in any process (S-8).**
+  `teploy-ship web` used to delete a denylist of names from its server's
+  environment, which missed several (`ANTHROPIC_AUTH_TOKEN`,
+  `CODEX_API_KEY`, …), while PID 1 kept the full environment. The server now
+  gets an allowlist generated from the flag reference over the web app's
+  import graph, minus the forge, sandbox, gateway and harness credentials,
+  and the image entrypoint applies it to PID 1 for `web` before node starts.
+  The worker's environment is untouched. Settings still shows the removed
+  credentials as set on the worker, and the enqueue gate counts them as held.
+- **The staging lock can no longer have two holders.** The cross-process lock
+  on a worker-side git staging repository took over a crashed holder's
+  lockfile by renaming it aside and linking it back when it was the wrong
+  file; with three processes a lock created in between made the link-back
+  fail and two processes held the lock. The lock is now a directory of
+  generation files (`<staging>.locks/`), each created once with link(2) and
+  never removed or replaced while it can be the holder's; a takeover creates
+  the next generation. Pinned by a test that hammers it with real processes,
+  half of which die holding it.
+- **Sealed harness credentials are bound to their row (S-11).** A stored
+  harness credential is now sealed with a key derived by HKDF-SHA256 from
+  `SHIP_CONFIG_KEY` with a random salt per value, and the row's id (binding
+  and version) as AES-GCM additional data, so a ciphertext copied onto another
+  project's binding or rolled back to an older version no longer opens.
+  Rows sealed the old way still open, and the worker re-seals them once at
+  start; a row it cannot open (a rotated key) is reported and left alone.
 - Dashboard CSP: `script-src` drops `'unsafe-inline'` (audit S-9). Ship's
   inline scripts are admitted by hash and the framework's by a per-response
   nonce; any other inline script is now blocked by the browser.
+
+### Fixed
+- `teploy-ship join` checks every forge the worker would send a credential
+  to — the allowlist's origins plus those named in `SHIP_GIT_TOKENS` and
+  `SHIP_GIT_TOKEN_ORIGIN` — with the token a run would present there
+  (binding included). A deployment that named its forges only through the
+  token settings used to be told there was no forge to check.
 
 ## [0.7.0] - 2026-12-16
 

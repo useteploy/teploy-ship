@@ -366,6 +366,47 @@ test("a forge that rejects the deploy token fails, because 'set' is not 'works'"
   assert.match(forge.fix ?? "", /mint a new one/);
 });
 
+/** A bundle without the allowlist (and with `extra`): the forges are named only through the token settings. */
+const tokenNamedBundle = (extra: string): Record<string, string> => parseEnvFile(BUNDLE.replace(/^SHIP_REPO_ALLOWLIST=.*\n/m, "") + extra);
+
+const FORGE = "http://forge.example:3000";
+const WITH_FORGE = { ...HEALTHY, [`${FORGE}/api/v1/user`]: { status: 200, body: JSON.stringify({ login: "bot" }) } };
+
+/** fakeFetch, recording the authorization header each URL was asked with. */
+function recordingFetch(routes: Record<string, { status: number; body?: string }>, seen: Map<string, string>): typeof globalThis.fetch {
+  const inner = fakeFetch(routes);
+  return (async (input: string | URL, init?: RequestInit) => {
+    seen.set(String(input), String((init?.headers as Record<string, string> | undefined)?.authorization ?? ""));
+    return inner(input, init);
+  }) as typeof globalThis.fetch;
+}
+
+test("join checks the forges named only through SHIP_GIT_TOKENS, with the token a run would send there", async () => {
+  const seen = new Map<string, string>();
+  const checks = await runJoinChecks(
+    deps({ planOver: { bundle: tokenNamedBundle(`SHIP_GIT_TOKENS={"${FORGE}":"per-origin-forge-token"}\n`) }, fetch: recordingFetch(WITH_FORGE, seen) }),
+  );
+  assert.equal(by(checks, `forge:${FORGE}`).status, "ok", formatChecks(checks));
+  assert.equal(seen.get(`${FORGE}/api/v1/user`), "token per-origin-forge-token", "the SHIP_GIT_TOKENS entry, not SHIP_GIT_TOKEN");
+  assert.ok(!checks.some((c) => c.name === "forge"), "no 'nothing to check' warning");
+});
+
+test("join checks the origin SHIP_GIT_TOKEN_ORIGIN binds the token to, and sends it nowhere else", async () => {
+  const seen = new Map<string, string>();
+  const bound = await runJoinChecks(deps({ planOver: { bundle: tokenNamedBundle(`SHIP_GIT_TOKEN_ORIGIN=${FORGE}\n`) }, fetch: recordingFetch(WITH_FORGE, seen) }));
+  assert.equal(by(bound, `forge:${FORGE}`).status, "ok", formatChecks(bound));
+  assert.equal(seen.get(`${FORGE}/api/v1/user`), "token 00b9493c485b7feff809be4f95461831e8b5fc8f");
+
+  // Bound to that forge, an allowlisted GitHub origin with no GitHub token gets nothing — and join says why.
+  const noGithub = parseEnvFile(BUNDLE.replace(/^SHIP_GITHUB_TOKEN=.*\n/m, "") + `SHIP_GIT_TOKEN_ORIGIN=${FORGE}\n`);
+  const seen2 = new Map<string, string>();
+  const checks = await runJoinChecks(deps({ planOver: { bundle: noGithub }, fetch: recordingFetch(WITH_FORGE, seen2) }));
+  const github = by(checks, "forge:https://github.com");
+  assert.equal(github.status, "fail");
+  assert.match(github.detail, /bound to http:\/\/forge\.example:3000/);
+  assert.equal(seen2.has("https://api.github.com/user"), false, "the bound token was never sent to GitHub");
+});
+
 test("EVERY sandbox host in the pool is checked, not just the first", async () => {
   const checks = await runJoinChecks(
     deps({
