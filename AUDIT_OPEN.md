@@ -1,5 +1,85 @@
 # Open audit items
 
+## 2026-12-17 — SHIP-02 tier 2 live proof, full sequence: the git legs hold; the credential scan hands the forge token to the workspace (OPEN, High)
+
+The live proof owed below, run against the live 0.7.1 deployment on both
+forges, each on a throwaway private repository (deleted afterwards) holding
+70 MiB of incompressible history, the project's sandbox network `none`, the
+rebuilt sudo-free images and sandbox daemon 0.2.0:
+
+- **Legs exercised, both forges:** clone → agent edit → suite → push → pull
+  request → park at the merge boundary; the base branch advanced; a review
+  follow-up on the open pull request (PR-head fetch, edit, push to the PR
+  branch); approve → `merge-rebase` (`rebased`, force-with-lease push to the
+  PR branch) → suite re-run. On GitHub the squash merge completed. On Forgejo
+  the re-run suite was the credential probe below, which failed on its finding
+  and so blocked the merge (`merge-decision: blocked`) — the merge itself is a
+  forge-API call on the worker, not a git leg.
+- **Multi-part upload through the real daemon (the 0.7.1 fix):** every cold
+  clone sent its ~70 MiB fetch bundle as three `putFile` parts (32 + 32 +
+  6 MiB, about 0.4 s each); `repo-setup` took 9–14 s cold. A warm reuse sent
+  no large transfer.
+- **The workspace's git metadata:** `.git/config` has the plain remote URL (no
+  userinfo), no file under `.git` (objects aside) holds the credential in any
+  form the probe checks, and no transfer file is left (an empty
+  `.git/ship-transfer/` directory remains).
+- **No clone, fetch, push or rebase exec carries the credential.** Two
+  independent checks: a capture of the worker↔daemon HTTP for the whole
+  sequence (every exec request's argv and env, every upload), scanned by hash
+  for the forge tokens raw and base64-wrapped, with the sandbox token as a
+  positive control (found in every request's header); and an in-guest probe,
+  run as the repository's test command, that samples `/proc/*/environ` and
+  `/proc/*/cmdline` of every visible process every 20 ms from a background
+  process it leaves running (it saw the workspace's `git bundle` /
+  `pack-objects` / `update-ref` execs), with a canary self-test proving it
+  sees another process's environment under gVisor.
+
+**Finding — the forwarded-credential scan puts the forge token in a
+workspace exec's environment.** Both checks found the forge token, and only
+in one place: `workspaceSecretValueScan` (`src/thread-warm.ts`) ships its
+needles as `SHIP_NEEDLES_B64` in the env of an exec inside the workspace, and
+the needle set includes `checkoutSecrets` (`src/durable.ts`) — the token the
+checkout used and its base64 forms. That exec runs at the push scan, the
+merge-park snapshot scan and the thread-snapshot scan: seven exec requests per
+forge in this sequence, and the probe's background process read the token from
+`/proc/<pid>/environ` of each scan's shell on both forges. That is the
+tier-2 threat exactly (a process the agent left running reads a credentialed
+process's environment), reintroduced by a check that was harmless while the
+credentialed git ran in the container anyway (the 2026-11-14 survey row for
+this scan). SHIP-02 tier 2 is therefore **not closed**.
+
+Fix (not built here): with `SHIP_GIT_OUTSIDE_SANDBOX` on, the workspace never
+receives the forge token, so the in-workspace scans must not carry it — drop
+the `git-token` needles from every scan that executes in the workspace (keep
+the forwarded harness credentials, which the workspace already holds by
+design), or match forge-token needles on the worker over content read out
+with the bounded reader. Pin it with a test that fails when any workspace exec
+env or argv contains the forge token (the shape `git-hardened.test.ts` already
+asserts for the git execs, extended to the scans). Until then the 2026-11-14
+advice stands: a fine-grained, single-repository token and a protected
+default branch.
+
+**Finding — every merge-park and thread snapshot was refused
+(`scan-walk-failed`).** `/tmp` is a snapshot-scan root, and the sandbox images
+(0.7.1 and the previous `:dev`) carry root-owned 0600 files in `/tmp` left by
+the image build (a node compile cache and a bun shared object); the run user
+cannot read them, so the scan's `find … -exec grep` fails and the snapshot is
+refused, fail-closed as designed. Effect: a parked run holds its live
+container instead of an image, nothing is restored, and no thread warmth is
+saved. Not caused by the sudo removal (the pre-change image has the same
+files). Fix: clear `/tmp` (and `/var/tmp`) at the end of each image build and
+add it to the build's invariant check.
+
+**Finding — a parked run replaced by a review follow-up kept its sandbox.**
+With no park image (the finding above), the replaced run is cancelled but its
+live container was not released (two observed; released by hand through the
+daemon API). The daemon's TTL and `SHIP_SANDBOX_REAP` bound it; the cancel
+path should dispose the handle the park holds.
+
+**The sudo-free images (0.7.1) and daemon 0.2.0 work for real runs:** the
+native harness, file edits, the suite (`uid 1000`, no `sudo`, `git` is
+`/usr/bin/git`) and every git leg above ran unchanged on both sandbox hosts.
+
 ## 2026-12-17 — December audit follow-ups: staging lock, join preflight, S-8 (b), S-11
 
 Four items left open by the 2026-12-15 change below, fixed in code (each its
@@ -229,7 +309,10 @@ ref, or swaps the push bundle, is caught; the size cap; the sweep).
 
 What this does NOT close, and what is owed:
 
-- Live proof — partial (2026-12-17). Against the live v0.7.0 deployment, a
+- Live proof — the full sequence ran later on 2026-12-17 (0.7.1, both forges;
+  the entry at the top of this file): the git legs hold, and it found the
+  forge token in the credential scan's environment, so tier 2 stays open.
+  The partial run before it: against the live v0.7.0 deployment, a
   private Forgejo repository (36 MiB of binary history) cloned through the
   real sandbox daemon with the project's sandbox network set to `none`:
   `repo-setup` passed in ~9 s (staging created, ~24 MiB bundle uploaded with
@@ -302,7 +385,7 @@ depth: a fine-grained single-repository token and a protected default branch.
 | SHIP-02 survey | A local executor's children share the worker's uid, so they can read `/proc/<worker>/environ` whatever the denylist says. Preview builds run as the worker user too and can read its home. | Run preview builds (and anything else that executes the agent's branch) in their own container or uid. Needs a decision on where `teploy build` runs. |
 | L8 item 4 | Preview containers have unrestricted egress. | A `teploy preview deploy` option that attaches the preview to an egress-restricted network (the sandbox egress bridge, or a per-preview `--internal` network with a allowlist), on by default for previews Ship created. |
 | S-9 | **Closed (2026-12-17).** `script-src` no longer has `'unsafe-inline'`: the dashboard's own inline scripts (`web/src/lib/inline-scripts.ts`) are admitted by SHA-256, the framework's loader-data and speculation-rules scripts by a per-response nonce (`context.cspNonce`). `web/src/lib/csp.test.ts` pins the header and that every inline `<script>` renders a hashed constant; `scripts/check-csp.mjs` (run by `smoke-image.sh` in CI) checks the served pages. `style-src` keeps `'unsafe-inline'` (inline `style` attributes throughout). | — |
-| S-10 | The Rust sandbox base is a moving tag (a documented decision in `images/versions.json`). The worker's default image is now versioned (`teploy.yml`: `SHIP_SANDBOX_IMAGE=ship-sandbox-harness:0.7.1`, 0.7.1); per-project image overrides on the project records still name `:dev` tags. | Move the project records to versioned tags. A digest pin for Rust needs a six-weekly bump owner; decide whether to take that on. |
+| S-10 | The Rust sandbox base is a moving tag (a documented decision in `images/versions.json`). The worker's default image is versioned (`SHIP_SANDBOX_IMAGE=ship-sandbox-harness:0.7.1`), and **since 2026-12-17 every project record names a versioned tag** (22 records moved from `:dev` to `:0.7.1` with `teploy-ship project set --image … --store postgres`; none left on `:dev`). Most of those records are managed by Akiroo, which owns `sandboxImage`: Ship shows the change as drift, and Akiroo's next row for a project writes back whatever image Akiroo holds. | Change the image in Akiroo's project settings too, or the next sync undoes it. A digest pin for Rust needs a six-weekly bump owner; decide whether to take that on. |
 | S-11 | **Fixed in code 2026-12-17** (section above) for sealed harness credentials. The runtime-config values (the Akiroo pull token) still use v1 sealing. | Move `runtime-config.ts` `SEALED_KEYS` to `sealBound` with the config key as AAD, read-both like the harness store. |
 | S-12 | Dashboard traffic over tailnet HTTP. | `tailscale serve` — documented in DEPLOY.md, "Dashboard exposure"; an operator step, not code. |
 | Audit SHIP-K (5) | "Run logs are served unredacted" — not reproduced: the status, content and live views scrub (`web/src/lib/run-read.test.ts`, `run-access.test.ts`). | Ask the auditor which surface was seen. If it is the admin-only artifact download, that is by design and should be said in the docs. |
