@@ -97,6 +97,31 @@ export function workspaceHandles(events: readonly { type: string; name?: string;
   return handles;
 }
 
+/**
+ * Destroy every workspace a terminal run's log names, best-effort: a handle
+ * already gone (the body's own settle, a park that snapshotted and
+ * disposed) is the daemon's 404 and is not reported. Never throws.
+ */
+export async function releaseTerminalWorkspaces(
+  events: readonly { type: string; name?: string; data?: unknown }[],
+  destroy: (handle: string) => Promise<void>,
+  log: (line: string) => void,
+  runId: string,
+): Promise<string[]> {
+  const released: string[] = [];
+  for (const handle of workspaceHandles(events)) {
+    try {
+      await destroy(handle);
+      released.push(handle);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!destroyFoundNothing(message)) log(`[worker] ${runId}: sandbox ${handle} could not be released: ${message}`);
+    }
+  }
+  if (released.length > 0) log(`[worker] ${runId}: released ${released.length} sandbox(es) the terminal run still held`);
+  return released;
+}
+
 /** What sandboxReaper reads — structural so tests share one shape. */
 export interface SandboxReapDeps {
   /** Every sandbox the configured daemons hold, pool-tagged. */
