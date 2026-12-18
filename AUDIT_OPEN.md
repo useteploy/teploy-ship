@@ -46,6 +46,15 @@ test that fails on the old code:**
   names (`releaseTerminalWorkspaces`, `src/sandbox-reap.ts`), unless a person
   holds a takeover of it; a handle already gone is a quiet 404.
 
+**Live check (0.7.2, 2026-12-17).** One run on a throwaway private Forgejo
+repository (clone, suite, push, pull request, park at `approve-merge`). An
+in-guest probe sampled every visible process's environment and command line
+from the first suite run through push and park (over 9,700 samples, with a
+planted control value it did find) and saw no forge-token hash. The park
+snapshot was recorded with a clean hygiene check, and cancelling the parked
+run released its sandbox. Not repeated on 0.7.2: the GitHub sequence, the
+follow-up and the rebase legs (exercised live on 0.7.1, below).
+
 The original finding follows.
 
 
