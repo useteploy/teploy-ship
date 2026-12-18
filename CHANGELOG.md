@@ -4,6 +4,51 @@ All notable changes to Teploy Ship are recorded here.
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-17
+
+Fixes for the three findings of the 2026-12-17 live proof of SHIP-02 tier 2
+(credentialed git outside the sandbox).
+
+### Upgrade notes
+- Rebuild the sandbox images (`images/build.sh`): they now ship `/tmp` and
+  `/var/tmp` empty, which is what lets park and thread snapshots be taken
+  again. An image built before this release still snapshots under 0.7.2 (the
+  scan passes over root-only build leftovers), but rebuilding removes the
+  leftovers themselves.
+
+### Security
+- **The forge token no longer enters the agent's workspace through the
+  credential scan (High, SHIP-02 tier 2).** The forwarded-credential scan
+  ran inside the workspace and received its needles, the forge token
+  included, in its own exec environment, where any process the agent left
+  running could read it from `/proc/<pid>/environ` (found by the live
+  proof's in-guest probe on both forges). With git running on the worker
+  (the default), the forge token is now worker-scoped: no in-workspace exec,
+  upload or file carries it in any form, and the in-workspace scans carry
+  only the harness credentials the workspace already holds. The push is
+  scanned for the forge tokens on the worker instead, over exactly the
+  objects it would publish (commits, trees and blobs not already on the
+  forge, merge commits included), before anything is sent; a finding refuses
+  the push by name. Pinned by a test that drives a whole run (clone, push,
+  merge park, rebase push, thread snapshot, warm follow-up) against a forge
+  that requires the token and asserts no workspace request carries it.
+
+### Fixed
+- **Park and thread snapshots are taken again.** The snapshot scan walks
+  `/tmp`, where the sandbox images carried root-only files from their own
+  build; the run user could not read them, so every park and thread snapshot
+  was refused (`scan-walk-failed`), parked runs held their live container and
+  no thread warmth was saved. The images now empty `/tmp` and `/var/tmp` at
+  the end of the build and check it, and the scan passes over (and counts) a
+  path the run user neither owns, nor can read, nor can write, since no
+  process of the run user can have written it. Anything the run user owns or
+  can write but cannot read still fails the scan.
+- **A parked run replaced by a review follow-up releases its sandbox.** A run
+  cancelled while parked never runs again, so its workspace was never
+  disposed and its container stayed up until the daemon's TTL. The worker now
+  releases the workspaces a cancelled or failed run's log names when it
+  settles the run (a workspace under a human takeover is left alone).
+
 ## [0.7.1] - 2026-12-17
 
 Follow-ups to the December 2026 security audit, and two defects the first
