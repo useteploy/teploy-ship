@@ -738,10 +738,14 @@ test("SHIP-02 tier 2 (live 2026-12-17): a worker-scoped credential never rides a
   // The forge token sits in the tree: the workspace scan must not be the
   // thing that finds it (it would have to be handed the value to do so).
   await writeFile(join(root, "leak.txt"), `${forge.value}\n`);
+  // An extra root standing in for /tmp and the vendor stores (the real ones
+  // are this machine's, not the test's).
+  const extra = await mkdtemp(join(tmpdir(), "tw-scope-root-"));
+  await writeFile(join(extra, "session.json"), "{}\n");
   for (const run of [
     () => workspaceSecretValueScan(recording, [forge, harness], "push", { base: "main" }),
-    () => workspaceSecretValueScan(recording, [forge, harness], "thread snapshot", { roots: snapshotScanRoots(["codex"]) }),
-    () => snapshotCredentialGate(recording, [forge, harness], "merge park snapshot", snapshotScanRoots(["claude-code"]), () => {}, "on"),
+    () => workspaceSecretValueScan(recording, [forge, harness], "thread snapshot", { roots: [extra] }),
+    () => snapshotCredentialGate(recording, [forge, harness], "merge park snapshot", [extra], () => {}, "on"),
   ]) {
     await run();
   }
