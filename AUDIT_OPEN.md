@@ -3,8 +3,7 @@
 ## 2026-12-17 — December audit follow-ups: staging lock, join preflight, S-8 (b), S-11
 
 Four items left open by the 2026-12-15 change below, fixed in code (each its
-own commit, each with a test that fails on the old code). Not yet released or
-deployed.
+own commit, each with a test that fails on the old code). Released in 0.7.1.
 
 - **Three-process staging-lock race (tier 2).** The lockfile's stale-holder
   takeover renamed the file aside and linked it back when it had moved a live
@@ -230,10 +229,47 @@ ref, or swaps the push bundle, is caught; the size cap; the sweep).
 
 What this does NOT close, and what is owed:
 
-- **Live proof owed:** one clone → push → rebase → follow-up through the real
-  sandbox daemon on a private Forgejo repository and on GitHub. The daemon's
-  file API (`putFile`) and the exec read-back were not exercised with multi-MiB bundles here; measure the
-  real ceiling on a large repository before trusting the 256 MiB default.
+- Live proof — partial (2026-12-17). Against the live v0.7.0 deployment, a
+  private Forgejo repository (36 MiB of binary history) cloned through the
+  real sandbox daemon with the project's sandbox network set to `none`:
+  `repo-setup` passed in ~9 s (staging created, ~24 MiB bundle uploaded with
+  putFile, workspace fetch and checkout), so the credentialed fetch can only
+  have run on the worker. The workspace's `.git/config` carried no
+  credential and no transfer files were left. Push, pull request, rebase
+  (force-with-lease) and follow-up were NOT exercised: the deployment's model
+  route failed authentication at the first turn. Still owed: those four legs
+  on Forgejo, the whole sequence on GitHub, and an in-guest check that no
+  workspace exec carries the credential (sandboxes run under gVisor, so
+  host-side /proc sampling cannot see in-guest processes). The same proof
+  found the two defects below, both fixed in 0.7.1.
+- **The real upload ceiling was 64 MiB, not 256 MiB — FIXED in 0.7.1.** The
+  sandbox daemon reads a `putFile` body through a 64 MiB `MaxBytesReader`; a
+  ~70 MiB fetch bundle failed `repo-setup` with a bare `write file:` and no
+  reason, well under `SHIP_GIT_BUNDLE_MAX_BYTES`. The worker now sends a
+  bundle in parts of at most 32 MiB (`UPLOAD_PART_BYTES`), the workspace
+  concatenates them and checks the sha256 the worker took before git reads
+  the bundle, and a refused upload is reported with the daemon's status and
+  words and the 64 MiB per-file limit. The 256 MiB default stays the
+  ceiling. Pinned by `src/git-outside.test.ts` against an executor that
+  refuses uploads past a limit, as the daemon does (fails on the old code),
+  with an altered part caught by the checksum. Multi-part transfer through
+  the real daemon is still to be exercised live.
+- **Staging's shallow boundary never deepened — FIXED in 0.7.1.** Staging
+  was created by a depth-1 clone and later `--depth 50` fetches ran through
+  the hardened shadow git directory, where `shallow` is a symlink. When a
+  fetch completes the history git unlinks `shallow`, which removed the
+  symlink and left staging's own file naming its first clone's tip: staging
+  believed its history stopped there, and a workspace cloned through it got
+  one commit instead of fifty (observed live; staging held the deeper objects,
+  unreachable to every walk). The hardened script now writes the shadow's
+  shallow state back after every shadow git (removes the repository's file
+  when git removed it, moves a replaced file back), which also covers the
+  in-container path, and staging is created at depth 50 like every fetch
+  into it. A staging repository 0.7.0 left heals on its next fetch. Pinned by
+  `src/git-hardened.test.ts` (real git, the symlink layout; fails on the old
+  code) and `src/git-outside.test.ts` (a 0.7.0-style depth-1 staging; a clone
+  gets min(history, 50) commits; a branch forked 65 commits back, past
+  staging's first clone, reaches the workspace and publishes).
 - Behaviour changes: the workspace no longer receives tags (fetches are
   `--no-tags`); a fetch whose new commits' parents lie beyond the
   workspace's shallow boundary fails at the bundle's prerequisites where an
@@ -266,7 +302,7 @@ depth: a fine-grained single-repository token and a protected default branch.
 | SHIP-02 survey | A local executor's children share the worker's uid, so they can read `/proc/<worker>/environ` whatever the denylist says. Preview builds run as the worker user too and can read its home. | Run preview builds (and anything else that executes the agent's branch) in their own container or uid. Needs a decision on where `teploy build` runs. |
 | L8 item 4 | Preview containers have unrestricted egress. | A `teploy preview deploy` option that attaches the preview to an egress-restricted network (the sandbox egress bridge, or a per-preview `--internal` network with a allowlist), on by default for previews Ship created. |
 | S-9 | **Closed (2026-12-17).** `script-src` no longer has `'unsafe-inline'`: the dashboard's own inline scripts (`web/src/lib/inline-scripts.ts`) are admitted by SHA-256, the framework's loader-data and speculation-rules scripts by a per-response nonce (`context.cspNonce`). `web/src/lib/csp.test.ts` pins the header and that every inline `<script>` renders a hashed constant; `scripts/check-csp.mjs` (run by `smoke-image.sh` in CI) checks the served pages. `style-src` keeps `'unsafe-inline'` (inline `style` attributes throughout). | — |
-| S-10 | The Rust sandbox base is a moving tag (a documented decision in `images/versions.json`), and the live worker names a mutable image tag. | Deploy-time: rebuild with `images/build.sh --tag <version>` and point `SHIP_SANDBOX_IMAGE` at the versioned tag. A digest pin for Rust needs a six-weekly bump owner; decide whether to take that on. |
+| S-10 | The Rust sandbox base is a moving tag (a documented decision in `images/versions.json`). The worker's default image is now versioned (`teploy.yml`: `SHIP_SANDBOX_IMAGE=ship-sandbox-harness:0.7.1`, 0.7.1); per-project image overrides on the project records still name `:dev` tags. | Move the project records to versioned tags. A digest pin for Rust needs a six-weekly bump owner; decide whether to take that on. |
 | S-11 | **Fixed in code 2026-12-17** (section above) for sealed harness credentials. The runtime-config values (the Akiroo pull token) still use v1 sealing. | Move `runtime-config.ts` `SEALED_KEYS` to `sealBound` with the config key as AAD, read-both like the harness store. |
 | S-12 | Dashboard traffic over tailnet HTTP. | `tailscale serve` — documented in DEPLOY.md, "Dashboard exposure"; an operator step, not code. |
 | Audit SHIP-K (5) | "Run logs are served unredacted" — not reproduced: the status, content and live views scrub (`web/src/lib/run-read.test.ts`, `run-access.test.ts`). | Ask the auditor which surface was seen. If it is the admin-only artifact download, that is by design and should be said in the docs. |
