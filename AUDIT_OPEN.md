@@ -1,5 +1,63 @@
 # Open audit items
 
+## 2026-12-18 — preview isolation: where the agent's branch runs (fixed in code, not live-proven)
+
+Closes in code the preview half of the SHIP-02 survey and L8 item 4. Needs a
+teploy-cli that advertises `build-untrusted-v1` and `preview-egress-v1`; with
+an older one every preview fails with that reason and nothing is built.
+
+**Where a preview build really ran**, read from teploy-cli v0.1.62. The survey
+row was partly out of date:
+
+| Build type | Where the branch's code ran | Now (`teploy build --untrusted`) |
+|---|---|---|
+| `build:` lines (`type: static`) | Nowhere. `sh -c` is in the static deployer; `teploy build` refuses a static app, and the lines come from the pinned operator config anyway. | same |
+| Dockerfile (the default) | Build steps in containers on the preview TARGET's docker, over SSH; the source is rsynced there. Not the worker's uid, but on the target's default bridge with LAN, tailnet and metadata in reach. | A BuildKit container of its own on the target, public internet only. |
+| Nixpacks (no Dockerfile) | On the target, planned by a process running as the SSH user, outside any container. | Refused. |
+| `build_local: true` | Build steps in containers on the WORKER's docker; Nixpacks as the worker's own uid. | Refused. |
+
+Two paths did reach the worker's uid and were not recorded:
+
+- **A hook.** `git worktree add` runs `post-checkout`. In an operator clone
+  with a relative `core.hooksPath` (husky sets `.husky/_`), the hook is the
+  branch's file. Reproduced in `src/deploy.test.ts`. Every git a preview
+  command starts now gets `core.hooksPath=/dev/null` and
+  `core.fsmonitor=false` through its environment (git 2.31+).
+- **A symlink.** A context directory, Dockerfile or ignore file that is a link
+  was read through: on the worker by the CLI's own checks (and by docker with
+  `build_local`), on the target by docker. Refused by `--untrusted`.
+
+On the worker a preview now runs git, teploy, rsync and ssh, none of them on
+the branch's instructions. `SHIP_PREVIEW_UNISOLATED_BUILD=accept-risk` gives
+the old builds back, and `SHIP_PREVIEW_EGRESS` sets the egress; anything but
+an exact value refuses the preview. The branch can set neither.
+
+**Still open.**
+
+- The live proof below.
+- `teploy` itself still runs as the worker's uid and parses the branch's
+  Dockerfile and ignore files. A bug in that parsing, in git or in rsync would
+  run as the worker.
+- A git filter (`filter.<name>.smudge`) that the operator's clone defines with
+  a path relative to the work tree would still run the branch's file.
+- A `local` run executor still shares the worker's uid (table below).
+- Preview builds run one at a time per target, and one that has waited 15
+  minutes for its turn fails. `SHIP_PREVIEW_TIMEOUT_MS` is also 15 minutes by
+  default and includes that wait.
+- The preview's own limits are in teploy-cli's AUDIT_OPEN.md (2026-12-18):
+  public egress is open, branches of one app share its build cache, nothing
+  watches for a flushed firewall.
+- `SHIP_PREVIEW_DESTINATION` cannot work: Ship passes `-d` to `teploy preview
+  deploy|list|destroy`, which do not have the flag. Found here, not changed.
+
+**Live proof owed**, after the CLI release and the Dockerfile's
+`TEPLOY_VERSION` bump: a Ship preview deploys; from inside it a LAN address, a
+tailnet peer, 169.254.169.254, the target's own addresses, another preview and
+a production container are refused while a public HTTPS fetch works; a
+Dockerfile probing the same addresses in `RUN` finds them refused; a tailnet
+client still gets the preview and a LAN client still gets 403; a project
+without a Dockerfile fails with the refusal.
+
 ## 2026-12-17 — SHIP-02 tier 2 live proof, full sequence: the git legs hold; the credential scan handed the forge token to the workspace (High — fixed in 0.7.2)
 
 **Resolution (0.7.2), all three findings below fixed in code, each with a
@@ -438,8 +496,8 @@ depth: a fine-grained single-repository token and a protected default branch.
 | Item | What is open | Plan |
 |---|---|---|
 | S-8 | (b) **fixed in code 2026-12-17** (section above): the web process gets an allowlist and the image entrypoint scrubs PID 1 for `web`. Still open: (a), and the allowlist still carries secrets code the web process imports can read (`SHIP_CONFIG_KEY`, `OBSERVE_API_KEY`, `AKIROO_PULL_TOKEN`, `SHIP_BOOTSTRAP_ADMIN_PASSWORD`, …) — kept because the web process may use them; each one dropped needs its web-side use ruled out first. | (a) Per-process `env` in teploy, so worker-only secrets are never injected into web — the real fix, it belongs to the deploy tool. |
-| SHIP-02 survey | A local executor's children share the worker's uid, so they can read `/proc/<worker>/environ` whatever the denylist says. Preview builds run as the worker user too and can read its home. | Run preview builds (and anything else that executes the agent's branch) in their own container or uid. Needs a decision on where `teploy build` runs. |
-| L8 item 4 | Preview containers have unrestricted egress. | A `teploy preview deploy` option that attaches the preview to an egress-restricted network (the sandbox egress bridge, or a per-preview `--internal` network with a allowlist), on by default for previews Ship created. |
+| SHIP-02 survey | A local executor's children share the worker's uid, so they can read `/proc/<worker>/environ` whatever the denylist says. (The preview-build half is fixed in code 2026-12-18, not live-proven: see that entry.) | Use a sandbox executor for anything that executes the agent's branch. |
+| L8 item 4 | Preview egress is confined in code (teploy-cli `preview-egress-v1`, 2026-12-18). Not live-proven. | Release the CLI, bump it in the Dockerfile, then run the live proof in the 2026-12-18 entry. |
 | S-9 | **Closed (2026-12-17).** `script-src` no longer has `'unsafe-inline'`: the dashboard's own inline scripts (`web/src/lib/inline-scripts.ts`) are admitted by SHA-256, the framework's loader-data and speculation-rules scripts by a per-response nonce (`context.cspNonce`). `web/src/lib/csp.test.ts` pins the header and that every inline `<script>` renders a hashed constant; `scripts/check-csp.mjs` (run by `smoke-image.sh` in CI) checks the served pages. `style-src` keeps `'unsafe-inline'` (inline `style` attributes throughout). | — |
 | S-10 | The Rust sandbox base is a moving tag (a documented decision in `images/versions.json`). The worker's default image is versioned (`SHIP_SANDBOX_IMAGE=ship-sandbox-harness:0.7.1`), and **since 2026-12-17 every project record names a versioned tag** (22 records moved from `:dev` to `:0.7.1` with `teploy-ship project set --image … --store postgres`; none left on `:dev`). Most of those records are managed by Akiroo, which owns `sandboxImage`: Ship shows the change as drift, and Akiroo's next row for a project writes back whatever image Akiroo holds. | Change the image in Akiroo's project settings too, or the next sync undoes it. A digest pin for Rust needs a six-weekly bump owner; decide whether to take that on. |
 | S-11 | **Fixed in code 2026-12-17** (section above) for sealed harness credentials. The runtime-config values (the Akiroo pull token) still use v1 sealing. | Move `runtime-config.ts` `SEALED_KEYS` to `sealBound` with the config key as AAD, read-both like the harness store. |
@@ -2042,6 +2100,11 @@ artifact-backed screenshots rather than its stale SDK/inline-image wiring.
 
 
 ## 2026-09-24 — preview containers have unrestricted egress (trust model; L8 open item 4, recorded by L13)
+
+**Fixed in code 2026-12-18, not live-proven** (entry of that date). Until the
+new CLI is released, deployed and proven, the statement below still describes
+the running system. The fix does not use `DOCKER-USER` (item 2): tailscaled
+accepts tailnet-bound packets ahead of it.
 
 A tailnet preview runs unreviewed, model-authored code as a deployed app on
 the preview target (compute-1). The sandbox allowlist does not apply to it:

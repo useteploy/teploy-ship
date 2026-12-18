@@ -14,6 +14,13 @@ const APP = await mkdtemp(join(tmpdir(), "ship-preview-operator-"));
 await writeFile(join(APP, "teploy.yml"), "app: api\nserver: operator-box\n");
 await writeFile(join(APP, "teploy.staging.yml"), "server: operator-staging\n");
 
+/** A CLI that advertises everything a preview needs. Tests about an older one script their own `version`. */
+const CURRENT_VERSION: CommandResult = {
+  code: 0,
+  stdout: JSON.stringify({ capabilities: ["preview-exposure", "build-untrusted-v1", "preview-egress-v1"], machine_interface: 2, version: "v0.2.0" }),
+  stderr: "",
+};
+
 /** A runner that plays scripted results and records every argv it saw. */
 function scriptedRunner(results: Record<string, CommandResult>): {
   run: CommandRunner;
@@ -35,7 +42,7 @@ function scriptedRunner(results: Record<string, CommandResult>): {
     const key = [argv[1], argv[2]?.startsWith("-") === false ? argv[2] : undefined]
       .filter((a): a is string => a !== undefined)
       .join(" ");
-    return results[key] ?? { code: 0, stdout: "", stderr: "" };
+    return results[key] ?? (key === "version" ? CURRENT_VERSION : undefined) ?? { code: 0, stdout: "", stderr: "" };
   };
   return { run, calls, cwds };
 }
@@ -81,7 +88,7 @@ test("a preview is built, deployed and reported — and the tag is passed, never
 
   const buildIdx = calls.findIndex((c) => c[0] === "teploy" && c[1] === "build");
   assert.ok(buildIdx !== -1, "nothing was built");
-  assert.deepEqual(calls[buildIdx], ["teploy", "build", "--json"]);
+  assert.deepEqual(calls[buildIdx], ["teploy", "build", "--json", "--untrusted"], "the branch's build steps run in the target's isolated builder");
   // ...and it ran in the WORKTREE, not the operator's checkout.
   assert.notEqual(cwds[buildIdx], APP, "building in the operator's directory builds the wrong commit");
   assert.match(cwds[buildIdx]!, /\.teploy-ship-preview-[a-f0-9-]+$/);
@@ -159,7 +166,7 @@ test("a branch that could carry a flag or a second command is refused before any
 test("the destination overlay reaches every command, or the preview lands on the wrong server", async () => {
   const { run, calls } = scriptedRunner({ build: OK_BUILD, "preview deploy": OK_DEPLOY, "preview list": OK_LIST });
   await deployPreview({ dir: APP, destination: "staging", ttl: "6h", bin: "/usr/local/bin/teploy", run }, "fix/login");
-  const teployCalls = calls.filter((c) => c[0] !== "git");
+  const teployCalls = calls.filter((c) => c[0] !== "git" && c[1] !== "version");
   assert.ok(teployCalls.length >= 3, "build, preview deploy and preview list all run");
   for (const argv of teployCalls) {
     assert.equal(argv[0], "/usr/local/bin/teploy");
@@ -295,6 +302,7 @@ test("parallel previews build their own exact commits and leave the operator che
     const heads:string[]=[]; const paths=new Set<string>();
     const runner:CommandRunner=async (argv,opts)=> {
       if(argv[0]==="git") return git(argv,opts);
+      if(argv[1]==="version") return CURRENT_VERSION;
       if(argv[1]==="build") {
         paths.add(opts.cwd); entered++; if(entered===2)release(); await barrier;
         const head=await git(["git","rev-parse","HEAD"],opts); assert.equal(head.code,0); heads.push(head.stdout.trim());
@@ -420,12 +428,6 @@ const TAILNET_LIST: CommandResult = {
   stderr: "",
 };
 
-const EXPOSURE_VERSION: CommandResult = {
-  code: 0,
-  stdout: JSON.stringify({ capabilities: ["preview-blue-green", "preview-canonical-id", "preview-exposure"], machine_interface: 2, version: "v0.2.0" }),
-  stderr: "",
-};
-
 test("tailnet mode: one IP implies sslip.io base, plain HTTP and the tailnet allowlist — all three or none", () => {
   const target = previewTargetFromEnv({ SHIP_PREVIEW_DIR: APP, SHIP_PREVIEW_TAILNET_IP: " 100.101.102.103 " });
   assert.deepEqual(target, {
@@ -457,7 +459,7 @@ test("tailnet mode: an address outside 100.64.0.0/10 refuses the preview instead
 
 test("tailnet mode: the route flags reach `teploy preview deploy` and the list row's own http URL is reported", async () => {
   const target = previewTargetFromEnv({ SHIP_PREVIEW_DIR: APP, SHIP_PREVIEW_TAILNET_IP: "100.101.102.103", SHIP_PREVIEW_DESTINATION: "staging" })!;
-  const { run, calls } = scriptedRunner({ version: EXPOSURE_VERSION, build: OK_BUILD, "preview deploy": TAILNET_DEPLOY, "preview list": TAILNET_LIST });
+  const { run, calls } = scriptedRunner({ build: OK_BUILD, "preview deploy": TAILNET_DEPLOY, "preview list": TAILNET_LIST });
   const outcome = await deployPreview({ ...target, run }, "fix/login");
   const teploy = calls.filter((c) => c[0] === "teploy").map((c) => c.slice(1, 3).join(" "));
   assert.deepEqual(teploy.slice(0, 2), ["version --json", "build --json"], "the capability is checked before the slow build");
@@ -525,15 +527,15 @@ test("tailnet mode: a CLI that does not advertise preview-exposure is refused be
     const { run, calls } = scriptedRunner({ version, build: OK_BUILD, "preview deploy": TAILNET_DEPLOY, "preview list": TAILNET_LIST });
     const outcome = await deployPreview({ ...target, run }, "fix/login");
     assert.equal(outcome.kind, "failed");
-    assert.match((outcome as { reason: string }).reason, /does not advertise the preview-exposure capability/);
+    assert.match((outcome as { reason: string }).reason, /does not advertise [^;]*preview-exposure/);
     assert.ok(!calls.some((c) => c[1] === "build" || c[1] === "preview"), `nothing built or deployed: ${JSON.stringify(calls)}`);
   }
 });
 
-test("default mode never asks the CLI for its version: the argv sequence is unchanged", async () => {
+test("every preview asks the CLI what it can isolate, once and before the build", async () => {
   const { run, calls } = scriptedRunner({ build: OK_BUILD, "preview deploy": OK_DEPLOY, "preview list": OK_LIST });
   await deployPreview({ dir: APP, run }, "fix/login");
-  assert.deepEqual(calls.filter((c) => c[0] === "teploy").map((c) => c[1]), ["build", "preview", "preview"]);
+  assert.deepEqual(calls.filter((c) => c[0] === "teploy").map((c) => c[1]), ["version", "build", "preview", "preview"]);
 });
 
 test("previewEgressAllow: the tailnet suffix for a declared preview, main's host only for the visual rung, nothing without a valid tailnet IP", async () => {
@@ -578,7 +580,96 @@ test("previewEnv passes what teploy needs to reach the target and nothing creden
     TEPLOY_TRIGGER_API_TOKEN: "x",
     SOMETHING_NEW_LATER: "unknown names are excluded by default",
   });
-  assert.deepEqual(Object.keys(env).sort(), ["HOME", "LC_ALL", "PATH", "SSH_AUTH_SOCK", "TEPLOY_SSH_KEY"]);
+  assert.deepEqual(Object.keys(env).sort(), ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_KEY_1", "GIT_CONFIG_VALUE_0", "GIT_CONFIG_VALUE_1", "HOME", "LC_ALL", "PATH", "SSH_AUTH_SOCK", "TEPLOY_SSH_KEY"]);
+});
+
+// ── Isolation of the agent's branch (preview isolation, 2026-12-18) ──
+
+test("a CLI that cannot isolate the build or confine the preview is refused before anything is built", async () => {
+  const version = (capabilities: string[]): CommandResult => ({ code: 0, stdout: JSON.stringify({ capabilities }), stderr: "" });
+  for (const [caps, missing] of [
+    [["preview-exposure"], /build-untrusted-v1/],
+    [["build-untrusted-v1"], /preview-egress-v1/],
+    [["preview-egress-v1"], /build-untrusted-v1/],
+  ] as const) {
+    const { run, calls } = scriptedRunner({ version: version([...caps]), build: OK_BUILD, "preview deploy": OK_DEPLOY, "preview list": OK_LIST });
+    const outcome = await deployPreview({ dir: APP, run }, "fix/login");
+    assert.equal(outcome.kind, "failed");
+    assert.match((outcome as { reason: string }).reason, missing);
+    assert.ok(!calls.some((c) => c[1] === "build" || c[1] === "preview"), "nothing is built or deployed");
+  }
+  // The opt-in lifts the build requirement only: the preview is still confined.
+  for (const [caps, kind] of [[["preview-egress-v1"], "deployed"], [["build-untrusted-v1"], "failed"]] as const) {
+    const { run, calls } = scriptedRunner({ version: version([...caps]), build: OK_BUILD, "preview deploy": OK_DEPLOY, "preview list": OK_LIST });
+    assert.equal((await deployPreview({ dir: APP, run, unisolatedBuild: true }, "fix/login")).kind, kind);
+    assert.ok(!calls.some((c) => c.includes("--untrusted")));
+  }
+});
+
+test("a build the CLI refuses to isolate fails the preview: it is never retried without --untrusted", async () => {
+  const { run, calls } = scriptedRunner({ build: { code: 1, stdout: "", stderr: "Error: --untrusted refuses build_local\n" } });
+  const outcome = await deployPreview({ dir: APP, run }, "fix/login");
+  assert.match((outcome as { reason: string }).reason, /refuses build_local/);
+  assert.equal(calls.filter((c) => c[1] === "build").length, 1);
+});
+
+test("preview isolation settings: exact values only, and a bad one refuses the preview", async () => {
+  const from = (env: Record<string, string>) => previewTargetFromEnv({ SHIP_PREVIEW_DIR: APP, ...env })!;
+  assert.deepEqual(from({ SHIP_PREVIEW_EGRESS: "none" }), { dir: APP, egress: "none" });
+  assert.deepEqual(from({ SHIP_PREVIEW_UNISOLATED_BUILD: "accept-risk" }), { dir: APP, unisolatedBuild: true });
+  for (const env of [{ SHIP_PREVIEW_EGRESS: "lan" }, { SHIP_PREVIEW_UNISOLATED_BUILD: "1" }, { SHIP_PREVIEW_UNISOLATED_BUILD: "true" }]) {
+    const target = from(env as unknown as Record<string, string>);
+    assert.equal(target.egress, undefined);
+    assert.equal(target.unisolatedBuild, undefined);
+    const { run, calls } = scriptedRunner({ build: OK_BUILD });
+    assert.equal((await deployPreview({ ...target, run }, "fix/login")).kind, "failed");
+    assert.equal(calls.length, 0);
+  }
+  const { run, calls } = scriptedRunner({ build: OK_BUILD, "preview deploy": OK_DEPLOY, "preview list": OK_LIST });
+  await deployPreview({ ...from({ SHIP_PREVIEW_EGRESS: "open" }), run }, "fix/login");
+  assert.deepEqual(calls.find((c) => c[1] === "preview" && c[2] === "deploy")!.slice(-2), ["--egress", "open"]);
+});
+
+test("checking the branch out runs none of its code, even where the operator's clone has a relative hooks path", async () => {
+  // husky leaves core.hooksPath=.husky/_ in a clone. In the preview worktree
+  // that directory is the branch's.
+  const root = await mkdtemp(join(tmpdir(), "ship-preview-hooks-"));
+  const clone = join(root, "clone");
+  const marker = join(root, "ran");
+  const git = hostRunner();
+  const exec = async (cwd: string, ...args: string[]) => {
+    const r = await git(["git", "-c", "user.name=t", "-c", "user.email=t@example.test", ...args], { cwd, timeoutMs: 20_000 });
+    assert.equal(r.code, 0, r.stderr);
+  };
+  await exec(root, "init", "-q", "-b", "main", "up");
+  await mkdir(join(root, "up/.husky/_"), { recursive: true });
+  await writeFile(join(root, "up/.husky/_/post-checkout"), `#!/bin/sh\necho x >> '${marker}'\n`, { mode: 0o755 });
+  await exec(join(root, "up"), "add", "-A");
+  await exec(join(root, "up"), "commit", "-q", "-m", "x");
+  await exec(join(root, "up"), "branch", "fix");
+  await exec(root, "clone", "-q", "up", "clone");
+  await writeFile(join(clone, "teploy.yml"), "app: api\n");
+  await exec(clone, "config", "core.hooksPath", ".husky/_");
+  // Control: a plain checkout there does run it.
+  await exec(clone, "worktree", "add", "-q", "--detach", join(root, "control"), "HEAD");
+  assert.match(await readFile(marker, "utf8"), /x/);
+  await rm(marker);
+
+  const { previewRunner } = await import("./deploy.js");
+  const real = previewRunner();
+  let checkedOut = false;
+  const outcome = await deployPreview({
+    dir: clone,
+    run: async (argv, opts) => {
+      if (argv[0] === "git") return real(argv, opts);
+      checkedOut = true;
+      return { code: 1, stdout: "", stderr: "stop here" };
+    },
+  }, "fix");
+  assert.equal(outcome.kind, "failed");
+  assert.ok(checkedOut, "the branch was checked out");
+  await assert.rejects(readFile(marker), "the branch's hook ran as the worker");
+  await rm(root, { recursive: true, force: true });
 });
 
 test("every preview command that runs on the agent's branch uses the allowlisted runner — deploy, rollback, destroy and the sweep alike", async () => {
@@ -644,6 +735,7 @@ test("review: teploy build and preview deploy read the operator's teploy config,
     const seen: Array<{ verb: string; files: Record<string, string> }> = [];
     const runner: CommandRunner = async (argv, opts) => {
       if (argv[0] === "git") return git(argv, opts);
+      if (argv[1] === "version") return CURRENT_VERSION;
       if (argv[1] === "build" || (argv[1] === "preview" && argv[2] === "deploy")) {
         const files: Record<string, string> = {};
         for (const name of ["teploy.yml", "teploy.yaml", "teploy.staging.yml", "teploy.prod.toml", "Dockerfile"]) {

@@ -1789,6 +1789,7 @@ await writeFile(join(PREVIEW_APP, "teploy.yml"), "app: api\nserver: operator-box
 function scriptedTeploy(overrides: Record<string, { code: number; stdout: string; stderr: string }> = {}) {
   const calls: string[][] = [];
   const table: Record<string, { code: number; stdout: string; stderr: string }> = {
+    version: { code: 0, stdout: `{"capabilities":["preview-exposure","build-untrusted-v1","preview-egress-v1"]}\n`, stderr: "" },
     build: { code: 0, stdout: `{"image":"repo-build-abc1234","version":"abc1234","built":true}\n`, stderr: "" },
     "preview deploy": { code: 0, stdout: "  Preview deployed: https://preview-x.example.com\n", stderr: "" },
     "preview list": { code: 0, stdout: "[]", stderr: "" },
@@ -4173,6 +4174,7 @@ function fakePreviewRunner(branchToUrl: (branch: string) => string): { run: Comm
       if (argv[3] === "worktree" && argv[4] === "remove") await rm(argv[6]!, { recursive: true, force: true });
       return { code: 0, stdout: "", stderr: "" };
     }
+    if (argv[1] === "version") return { code: 0, stdout: `{"capabilities":["preview-exposure","build-untrusted-v1","preview-egress-v1"]}\n`, stderr: "" };
     if (argv[1] === "build") return { code: 0, stdout: `{"image":"img-ladder-1"}\n`, stderr: "" };
     if (argv[1] === "preview" && argv[2] === "deploy") {
       return { code: 0, stdout: `Preview deployed: ${branchToUrl(argv[3] ?? "")}\n`, stderr: "" };
