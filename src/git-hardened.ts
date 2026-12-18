@@ -31,7 +31,9 @@
  *     $shadow/FETCH_HEAD   -> <workspace>/.git/FETCH_HEAD   (symlink)
  *
  * so the objects, refs and shallow boundary a fetch writes and a push reads
- * are the workspace's own, while its config, its worktree config, its hooks
+ * are the workspace's own (`shallow` is written back after every shadow git:
+ * git unlinks it when a fetch completes the history, which would remove only
+ * the symlink), while its config, its worktree config, its hooks
  * directory, its `info/attributes` and its index are simply not part of the
  * repository git sees. The shadow is bare and git runs with the shadow as its
  * working directory: no work tree, so no `.gitattributes`, no filters, no
@@ -195,8 +197,22 @@ export function hardenedGitScript(url: string, body: string): string {
       '[ "$(_sg_run 0 "$_sg_dir/repo" "$_sg_dir/repo" remote get-url --push origin 2>/dev/null)" = "$SHIP_GIT_URL" ] || ' +
       `${refuse("git configuration outside the repository (system gitconfig) rewrites the remote URL; refusing to send the credential anywhere but the recorded remote")}; ` +
       "}",
-    'ship_git() { _sg_shadow && _sg_run 1 "$_sg_dir/repo" "$_sg_dir/repo" "$@"; }',
-    'ship_git_plain() { _sg_shadow && _sg_run 0 "$_sg_dir/repo" "$_sg_dir/repo" "$@"; }',
+    // The shallow boundary back into the repository after every shadow git.
+    // Git writes `shallow` through the symlink (its lockfile resolves it), but
+    // when a fetch completes the history it UNLINKS the file — which removes
+    // the shadow's symlink and leaves the repository's own `shallow` naming
+    // commits that now have their parents: the repository then believes its
+    // history stops there, and every walk (a bundle, a log) stops with it
+    // (found live, 2026-12-17). A regular file in its place (a git that
+    // writes by rename without resolving) is moved back over the original.
+    "_sg_sync_shallow() { " +
+      '[ -L "$_sg_dir/repo/shallow" ] && return 0; ' +
+      'rm -f "$_sg_ws/.git/shallow" || return 1; ' +
+      'if [ -f "$_sg_dir/repo/shallow" ]; then mv -f "$_sg_dir/repo/shallow" "$_sg_ws/.git/shallow" || return 1; fi; ' +
+      'rm -f "$_sg_dir/repo/shallow"; ln -s "$_sg_ws/.git/shallow" "$_sg_dir/repo/shallow"; ' +
+      "}",
+    'ship_git() { _sg_shadow && { _sg_run 1 "$_sg_dir/repo" "$_sg_dir/repo" "$@"; _sg_rc=$?; _sg_sync_shallow || { [ "$_sg_rc" -ne 0 ] || _sg_rc=1; }; return $_sg_rc; }; }',
+    'ship_git_plain() { _sg_shadow && { _sg_run 0 "$_sg_dir/repo" "$_sg_dir/repo" "$@"; _sg_rc=$?; _sg_sync_shallow || { [ "$_sg_rc" -ne 0 ] || _sg_rc=1; }; return $_sg_rc; }; }',
     'ship_git_clone() { _sg_run 1 "$_sg_ws" "" "$@"; }',
     'ship_git_here() { _sg_run 0 "$_sg_ws" "" "$@"; }',
     body,
