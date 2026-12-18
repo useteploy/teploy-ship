@@ -4,6 +4,22 @@ All notable changes to Teploy Ship are recorded here.
 
 ## [Unreleased]
 
+### Upgrade notes
+- Previews need a teploy CLI that advertises `build-untrusted-v1` and
+  `preview-egress-v1`. With an older one every preview fails with that reason;
+  nothing is built or deployed. On the preview target they also need iptables,
+  Docker buildx, and root or passwordless sudo for the SSH user.
+- A preview of an app without a Dockerfile, or with `build_local`, is now
+  refused, and a preview can no longer reach private services. See
+  `SHIP_PREVIEW_UNISOLATED_BUILD` and `SHIP_PREVIEW_EGRESS` in DEPLOY.md.
+
+### Security
+- **The agent's branch no longer runs next to the worker or inside the
+  target's network.** A preview's build steps run in an isolated builder on
+  the target, and the preview container reaches the public internet only.
+- `git worktree add` for a preview no longer runs a hook from the agent's
+  branch when the operator's clone has a relative `core.hooksPath` (husky).
+
 ## [0.7.2] - 2026-12-17
 
 Fixes for the three findings of the 2026-12-17 live proof of SHIP-02 tier 2
