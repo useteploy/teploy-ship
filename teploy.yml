@@ -186,7 +186,10 @@ env:
   # SHIP_SANDBOX_HOST_CPUS / _MEMORY_MB (app secrets) size every sandbox from
   # ONE host figure, so they are set to the smaller box (3 cpu).
   SHIP_SANDBOX_URL: http://100.107.192.39:7439,http://100.85.188.104:7439
-  SHIP_SANDBOX_IMAGE: ship-sandbox-harness:dev
+  # A versioned tag, not the mutable `:dev` (audit S-10): built on every
+  # sandbox host with `images/build.sh --acp --tag <version> go node` before
+  # a deploy that names it. Since 0.7.1 the images carry no sudo.
+  SHIP_SANDBOX_IMAGE: ship-sandbox-harness:0.7.1
   SHIP_SANDBOX_NETWORK: egress
 
   # Pinned rather than derived, and this is a KNOWN GAP being worked around: B1

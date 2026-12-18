@@ -583,3 +583,38 @@ test("review: the hardened git follows no redirect, not even the initial one", a
     await new Promise<void>((resolve) => redirector.close(() => resolve()));
   }
 });
+
+/**
+ * Live finding 2026-12-17: a fetch that completes a shallow repository's
+ * history UNLINKS `shallow`, and through the shadow that removed the symlink
+ * while the repository's own file kept naming the old boundary. The staging
+ * repository then believed its history stopped at its first clone's tip, and
+ * a workspace cloned through it got one commit instead of fifty.
+ */
+for (const commits of [20, 70]) {
+  test(`SHIP-02: a deepening fetch through the shadow updates the repository's own shallow boundary (${commits} commits)`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "git-hardened-shallow-"));
+    const seed = new LocalExecutor({ root, env: { GIT_CONFIG_GLOBAL: "/dev/null" } });
+    const made = await seed.exec(
+      `mkdir src && cd src && git init -q -b main . && git config user.email a@b && git config user.name x && ` +
+        `for i in $(seq 1 ${commits}); do echo $i >> f.txt; git add -A; git commit -qm c$i; done && ` +
+        `cd .. && git clone -q --no-checkout --depth 1 file://${root}/src repo && cat repo/.git/shallow`,
+    );
+    assert.equal(made.exitCode, 0, made.stderr);
+    const work = new LocalExecutor({ root: join(root, "repo"), env: { GIT_CONFIG_GLOBAL: "/dev/null" } });
+    const fetched = await work.exec(
+      hardenedGitScript(join(root, "src"), 'ship_git fetch -q --no-tags --depth 50 "$SHIP_GIT_URL" +refs/heads/main:refs/remotes/origin/main 2>&1'),
+      { timeoutMs: 60_000 },
+    );
+    assert.equal(fetched.exitCode, 0, fetched.stdout + fetched.stderr);
+    const count = Number((await work.exec("git rev-list --count refs/remotes/origin/main")).stdout.trim());
+    assert.equal(count, Math.min(commits, 50), "the repository's own git sees the deepened history");
+    const shallow = join(root, "repo", ".git", "shallow");
+    if (commits <= 50) {
+      assert.equal(existsSync(shallow), false, "complete history: the repository's shallow file is gone, as git left it");
+    } else {
+      const boundary = readFileSync(shallow, "utf8").trim().split("\n");
+      assert.deepEqual(boundary, [(await work.exec("git rev-parse refs/remotes/origin/main~49")).stdout.trim()]);
+    }
+  });
+}

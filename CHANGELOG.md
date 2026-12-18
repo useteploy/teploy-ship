@@ -4,6 +4,11 @@ All notable changes to Teploy Ship are recorded here.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-17
+
+Follow-ups to the December 2026 security audit, and two defects the first
+live proof of the git-outside-the-sandbox path found.
+
 ### Upgrade notes
 - The web container passes on only the environment variables Ship's web
   process reads (plus system, proxy, TLS and `PG*` variables): a variable
@@ -13,6 +18,8 @@ All notable changes to Teploy Ship are recorded here.
 - Stored harness credentials are re-sealed in a new format at worker start;
   an older worker cannot open one a newer dashboard stored, so upgrade joined
   workers together with the dashboard.
+- Git staging repositories left by 0.7.0 repair themselves on their next
+  fetch; nothing to do.
 
 ### Security
 - **The web container holds no worker credentials, in any process (S-8).**
@@ -45,6 +52,19 @@ All notable changes to Teploy Ship are recorded here.
   nonce; any other inline script is now blocked by the browser.
 
 ### Fixed
+- **Git bundles over 64 MiB reach the sandbox.** The sandbox daemon accepts at
+  most 64 MiB per file upload, well under `SHIP_GIT_BUNDLE_MAX_BYTES` (256 MiB),
+  so a large clone failed at `repo-setup` with a bare `write file:`. The
+  worker now uploads a bundle in parts of at most 32 MiB, and the workspace
+  reassembles it and checks its sha256 before git reads it. A refused upload
+  is reported with the daemon's status and message and the per-file limit.
+- **A clone through the worker's staging repository gets its full depth.**
+  When a fetch completed a shallow staging repository's history, git removed
+  the shallow file through the hardened git's shadow directory, removing only
+  a symlink; staging kept its first clone's boundary, and a workspace cloned
+  through it got a single commit. The hardened git now writes the shallow
+  state back after every command, and staging is created at depth 50, the
+  depth of every fetch into it.
 - `teploy-ship join` checks every forge the worker would send a credential
   to — the allowlist's origins plus those named in `SHIP_GIT_TOKENS` and
   `SHIP_GIT_TOKEN_ORIGIN` — with the token a run would present there

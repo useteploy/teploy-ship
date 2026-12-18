@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { mkdtemp, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -12,6 +13,8 @@ import { commitAndPush, recordBaseSha, setupRepo, type RepoRef } from "./git.js"
 import {
   CACHE_REF_TTL_MS,
   GC_INTERVAL_MS,
+  SANDBOX_UPLOAD_MAX_BYTES,
+  UPLOAD_PART_BYTES,
   bundleMaxBytes,
   gitOutsideSandbox,
   maintainStaging,
@@ -103,7 +106,7 @@ test("tier 2: a second fetch sends only what the workspace lacks", async () => {
   await seed.exec(`echo 4 >> f.txt && git commit -qam c4 && git push -q ${bare} main`);
   const sizes: number[] = [];
   const watched = { ...work, exec: work.exec.bind(work), getFile: work.getFile.bind(work), destroy: work.destroy.bind(work), putFile: async (path: string, data: Uint8Array | string) => {
-    if (path.endsWith(".bundle")) sizes.push(typeof data === "string" ? data.length : data.byteLength);
+    if (/\.part\d+$/.test(path)) sizes.push(typeof data === "string" ? data.length : data.byteLength);
     return work.putFile(path, data);
   } } as AgentExecutor;
   const [sha] = await outsideFetch(watched, ref, "", [{ from: "refs/heads/main", to: "refs/remotes/origin/main" }]);
@@ -368,4 +371,144 @@ test("tier 2: the sweep removes staging repositories unused for a week and keeps
   assert.deepEqual(removed.sort(), [join(root, dirs[0]!), legacy].sort());
   assert.ok(readdirSync(root).filter((n) => /^[0-9a-f]{32}$/.test(n)).length === dirs.length - 1);
   assert.ok(existsSync(join(root, `${dirs[0]!}.locks`)), "a lock directory is never swept: empty, it reads as unheld");
+});
+
+/** A forge whose main has `commits` commits, each adding `bytes` random bytes (incompressible) to its own file. */
+async function longForge(name: string, commits: number, bytes = 0): Promise<{ ref: RepoRef; bare: string; seed: LocalExecutor }> {
+  const root = await mkdtemp(join(tmpdir(), `${name}-forge-`));
+  const seedDir = await mkdtemp(join(tmpdir(), `${name}-seed-`));
+  const seed = new LocalExecutor({ root: seedDir, env: { GIT_CONFIG_GLOBAL: "/dev/null" } });
+  const bare = join(root, "repo.git");
+  const blob = bytes > 0 ? `head -c ${bytes} /dev/urandom > blob$i.bin; ` : "";
+  const made = await seed.exec(
+    "git init -q -b main . && git config user.email t@t && git config user.name t && " +
+      `for i in $(seq 1 ${commits}); do echo $i >> f.txt; ${blob}git add -A; git commit -qm c$i; done && ` +
+      `git clone -q --bare . ${bare}`,
+    { timeoutMs: 120_000 },
+  );
+  assert.equal(made.exitCode, 0, made.stderr);
+  return { ref: { kind: "forgejo", base: "file://", owner: "local", repo: name, cloneUrl: bare }, bare, seed };
+}
+
+/** The sandbox daemon's upload refusal, as the SDK surfaces it: an AgentError-shaped error whose detail is the daemon's bare `write file:`. */
+function cappedUploads(inner: LocalExecutor, limit: number, tamper?: (path: string, data: Uint8Array) => Uint8Array): AgentExecutor & { parts: number[] } {
+  const parts: number[] = [];
+  return {
+    parts,
+    exec: inner.exec.bind(inner),
+    getFile: inner.getFile.bind(inner),
+    destroy: inner.destroy.bind(inner),
+    async putFile(path: string, data: Uint8Array | string) {
+      const size = typeof data === "string" ? Buffer.byteLength(data) : data.byteLength;
+      if (size > limit) {
+        throw Object.assign(new Error("write file: "), { name: "AgentError", problem: { status: 400, title: "Bad Request", detail: "write file: " } });
+      }
+      if (/\.part\d+$/.test(path)) parts.push(size);
+      return inner.putFile(path, tamper !== undefined && typeof data !== "string" ? tamper(path, data) : data);
+    },
+  } as AgentExecutor & { parts: number[] };
+}
+
+test("live finding: a bundle over the sandbox daemon's per-file limit goes in parts and arrives whole", { timeout: 120_000 }, async () => {
+  assert.ok(UPLOAD_PART_BYTES <= SANDBOX_UPLOAD_MAX_BYTES / 2, "the default part leaves the daemon's limit room to spare");
+  // ~300 KiB of incompressible history against a daemon that takes 64 KiB a file.
+  const { ref, seed } = await longForge("outside-parts", 3, 100 * 1024);
+  const inner = new LocalExecutor({ root: await mkdtemp(join(tmpdir(), "outside-parts-work-")), env: { GIT_CONFIG_GLOBAL: "/dev/null" } });
+  await inner.exec("git init -q -b main .");
+  const work = cappedUploads(inner, 64 * 1024);
+  const [sha] = await outsideFetch(work, ref, "", [{ from: "refs/heads/main", to: "refs/remotes/origin/main" }], { uploadPartBytes: 32 * 1024 });
+  assert.equal(sha, (await seed.exec("git rev-parse HEAD")).stdout.trim());
+  assert.equal((await inner.exec("git rev-parse refs/remotes/origin/main")).stdout.trim(), sha);
+  assert.ok(work.parts.length >= 9, `sent in ${work.parts.length} parts`);
+  assert.ok(work.parts.every((n) => n <= 32 * 1024));
+  assert.equal((await inner.exec("git rev-parse refs/remotes/origin/main:blob2.bin")).stdout.trim(), (await seed.exec("git rev-parse HEAD:blob2.bin")).stdout.trim());
+  assert.equal((await inner.exec("ls .git/ship-transfer 2>/dev/null | wc -l")).stdout.trim(), "0", "no part is left behind");
+});
+
+test("live finding: the daemon's refusal of an upload is reported with its status, its words and the limit", { timeout: 120_000 }, async () => {
+  const { ref } = await longForge("outside-refused", 2, 100 * 1024);
+  const inner = new LocalExecutor({ root: await mkdtemp(join(tmpdir(), "outside-refused-work-")), env: { GIT_CONFIG_GLOBAL: "/dev/null" } });
+  await inner.exec("git init -q -b main .");
+  await assert.rejects(
+    outsideFetch(cappedUploads(inner, 64 * 1024), ref, "", [{ from: "refs/heads/main", to: "refs/remotes/origin/main" }], { uploadPartBytes: 1024 * 1024 }),
+    (e: Error) => /status 400/.test(e.message) && /write file:/.test(e.message) && /no reason given/.test(e.message) && /64 MiB/.test(e.message) && /part 1 of 1/.test(e.message),
+  );
+  assert.equal((await inner.exec("ls .git/ship-transfer 2>/dev/null | wc -l")).stdout.trim(), "0", "a refused upload leaves nothing behind");
+});
+
+test("live finding: a part that arrives altered fails the sha256 check before git reads the bundle", { timeout: 120_000 }, async () => {
+  const { ref } = await longForge("outside-tampered", 2, 100 * 1024);
+  const inner = new LocalExecutor({ root: await mkdtemp(join(tmpdir(), "outside-tampered-work-")), env: { GIT_CONFIG_GLOBAL: "/dev/null" } });
+  await inner.exec("git init -q -b main .");
+  const flip = (path: string, data: Uint8Array): Uint8Array => {
+    if (!path.endsWith(".part0001")) return data;
+    const copy = new Uint8Array(data);
+    copy[copy.length - 1] = copy[copy.length - 1]! ^ 0xff;
+    return copy;
+  };
+  await assert.rejects(
+    outsideFetch(cappedUploads(inner, 64 * 1024, flip), ref, "", [{ from: "refs/heads/main", to: "refs/remotes/origin/main" }], { uploadPartBytes: 32 * 1024 }),
+    (e: Error) => /sha256/.test(e.message),
+  );
+  assert.equal((await inner.exec("git rev-parse -q --verify refs/remotes/origin/main || echo none")).stdout.trim(), "none");
+});
+
+for (const commits of [20, 70]) {
+  test(`live finding: a clone through staging gets min(history, 50) commits, not the first clone's boundary (${commits} commits)`, { timeout: 120_000 }, async () => {
+    const { ref, bare, seed } = await longForge(`outside-depth-${commits}`, commits);
+    const work = new LocalExecutor({ root: await mkdtemp(join(tmpdir(), "outside-depth-work-")), env: { GIT_CONFIG_GLOBAL: "/dev/null" } });
+    await setupRepo(work, { ref, token: "", runId: `run-depth-${commits}` });
+    assert.equal((await work.exec("git rev-list --count HEAD")).stdout.trim(), String(Math.min(commits, 50)));
+    // Staging is a shallow clone at the fetches' depth, as it is against a forge, and its own boundary is current.
+    const root = stagingRoot();
+    const name = readdirSync(root).find((n) => /^[0-9a-f]{32}$/.test(n) && readFileSync(join(root, n, ".git", "config"), "utf8").includes(bare));
+    assert.ok(name !== undefined, "the staging repository for this forge");
+    const shallow = join(root, name, ".git", "shallow");
+    if (commits <= 50) assert.equal(existsSync(shallow), false, "complete history: no boundary");
+    else assert.deepEqual(readFileSync(shallow, "utf8").trim().split("\n"), [(await seed.exec("git rev-parse HEAD~49")).stdout.trim()]);
+    // And again from the same staging repository, as the next run would.
+    const again = new LocalExecutor({ root: await mkdtemp(join(tmpdir(), "outside-depth-again-")), env: { GIT_CONFIG_GLOBAL: "/dev/null" } });
+    await setupRepo(again, { ref, token: "", runId: `run-depth-${commits}b` });
+    assert.equal((await again.exec("git rev-list --count HEAD")).stdout.trim(), String(Math.min(commits, 50)));
+  });
+}
+
+for (const commits of [20, 70]) {
+  test(`live finding: a staging repository 0.7.0 left (a depth-1 clone) deepens on the next fetch (${commits} commits)`, { timeout: 120_000 }, async () => {
+    const { ref, bare, seed } = await longForge(`outside-legacy-${commits}`, commits);
+    // What 0.7.0 made on first use: a depth-1 clone, its boundary the tip.
+    const dir = join(stagingRoot(), createHash("sha256").update(ref.cloneUrl).digest("hex").slice(0, 32));
+    execSync(`git clone -q --no-checkout --depth 1 file://${bare} ${dir}`, { env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } });
+    assert.equal(readFileSync(join(dir, ".git", "shallow"), "utf8").trim(), (await seed.exec("git rev-parse HEAD")).stdout.trim());
+    const work = new LocalExecutor({ root: await mkdtemp(join(tmpdir(), "outside-legacy-work-")), env: { GIT_CONFIG_GLOBAL: "/dev/null" } });
+    await setupRepo(work, { ref, token: "", runId: `run-legacy-${commits}` });
+    assert.equal((await work.exec("git rev-list --count HEAD")).stdout.trim(), String(Math.min(commits, 50)), "the workspace gets the fetch's depth, not one commit");
+    const shallow = join(dir, ".git", "shallow");
+    if (commits <= 50) assert.equal(existsSync(shallow), false, "complete history: staging's stale boundary is gone");
+    else assert.deepEqual(readFileSync(shallow, "utf8").trim().split("\n"), [(await seed.exec("git rev-parse HEAD~49")).stdout.trim()]);
+  });
+}
+
+for (const legacy of [false, true]) test(`live finding: a branch forked further back than staging's first clone reaches the workspace${legacy ? " (a staging repository 0.7.0 left)" : ""}`, { timeout: 120_000 }, async () => {
+  const { ref, bare, seed } = await longForge(`outside-forked-${legacy}`, 70);
+  if (legacy) {
+    const dir = join(stagingRoot(), createHash("sha256").update(ref.cloneUrl).digest("hex").slice(0, 32));
+    execSync(`git clone -q --no-checkout --depth 1 file://${bare} ${dir}`, { env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } });
+  }
+  // Forked at c5, sixty-five commits behind main: past the first clone's boundary.
+  await seed.exec(`git checkout -q -b old HEAD~65 && echo old >> old.txt && git add -A && git commit -qm o1 && echo old2 >> old.txt && git commit -qam o2 && git push -q ${bare} old && git checkout -q main`);
+  const fork = (await seed.exec("git rev-parse old~2")).stdout.trim();
+  const work = new LocalExecutor({ root: await mkdtemp(join(tmpdir(), "outside-forked-work-")), env: { GIT_CONFIG_GLOBAL: "/dev/null" } });
+  await setupRepo(work, { ref, token: "", runId: "run-forked" });
+  const [sha] = await outsideFetch(work, ref, "", [{ from: "refs/heads/old", to: "refs/remotes/origin/old" }]);
+  assert.equal(sha, (await seed.exec("git rev-parse old")).stdout.trim());
+  assert.equal((await work.exec("git rev-parse refs/remotes/origin/old")).stdout.trim(), sha);
+  assert.equal((await work.exec(`git cat-file -t ${fork}`)).stdout.trim(), "commit", "the fork point came with the branch");
+  assert.equal((await work.exec("git rev-list --count refs/remotes/origin/old")).stdout.trim(), "7", "the branch's whole history: five of main's commits and its own two");
+  assert.equal((await work.exec("git rev-list --count HEAD")).stdout.trim(), "50", "main keeps its own depth");
+  // And it publishes: a commit on the old branch goes back through staging.
+  await work.exec("git checkout -q -b ship/forked refs/remotes/origin/old && echo fix >> old.txt && git -c user.email=t@t -c user.name=t commit -qam fix");
+  const head = (await work.exec("git rev-parse HEAD")).stdout.trim();
+  await outsidePush(work, ref, "", { sha: head, branch: "ship/forked", bases: ["old"] });
+  assert.equal((await new LocalExecutor({ root: bare }).exec("git rev-parse refs/heads/ship/forked")).stdout.trim(), head);
 });
