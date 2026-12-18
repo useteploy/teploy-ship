@@ -7,6 +7,7 @@ import { gitOutsideSandbox, outsideClone, outsideDefaultBranch, outsideFetch, ou
 import { forgeFetch } from "./forge-egress.js";
 import { publishLimitsFromEnv, screenPublication } from "./publish-policy.js";
 import type { PublishLimits, PublishScreen } from "./publish-policy.js";
+import type { KnownSecret } from "./redact.js";
 
 /**
  * The git verb's plumbing. Everything here is HARNESS-side: the token is
@@ -280,12 +281,23 @@ async function fetchBranches(executor: AgentExecutor, ref: RepoRef, token: strin
  * always the URL on record, handed in as `ref`; the commit is pushed by the
  * sha the harness read, never by a ref of the workspace's.
  */
-async function pushCommit(executor: AgentExecutor, ref: RepoRef, token: string, options: { sha: string; branch: string; lease?: string; bases?: string[] }): Promise<void> {
+async function pushCommit(
+  executor: AgentExecutor,
+  ref: RepoRef,
+  token: string,
+  options: { sha: string; branch: string; lease?: string; bases?: string[]; secrets?: readonly KnownSecret[] },
+): Promise<void> {
   const sha = assertGitSafe("sha", options.sha);
   const branch = assertGitSafe("branch", options.branch);
   const lease = options.lease !== undefined ? assertGitSafe("sha", options.lease) : undefined;
   if (gitOutsideSandbox()) {
-    await outsidePush(executor, ref, token, { sha, branch, ...(lease !== undefined ? { lease } : {}), bases: (options.bases ?? []).map((b) => assertGitSafe("branch", b)) });
+    await outsidePush(executor, ref, token, {
+      sha,
+      branch,
+      ...(lease !== undefined ? { lease } : {}),
+      bases: (options.bases ?? []).map((b) => assertGitSafe("branch", b)),
+      ...(options.secrets !== undefined ? { secrets: options.secrets } : {}),
+    });
     return;
   }
   const withLease = lease !== undefined ? `--force-with-lease=refs/heads/${branch}:${lease} ` : "";
@@ -699,7 +711,16 @@ export async function commitAndPush(
   // forge named for the PR — and is handed to the hardened git as the only
   // remote it has. The commit is pushed by the sha just read, not by `HEAD`:
   // the hardened git has no work tree and no HEAD of the workspace's to read.
-  await pushCommit(executor, target, targetToken, { sha, branch: checkout.branch, bases: [checkout.base] });
+  // Both of the run's forge tokens are matched by the worker-side scan
+  // (git-outside.ts scanOutgoingObjects): the target's, and the other one a
+  // fork pull request also holds.
+  const forgeTokens = [token, options.headToken ?? ""].filter((t) => t !== "" && t !== targetToken);
+  await pushCommit(executor, target, targetToken, {
+    sha,
+    branch: checkout.branch,
+    bases: [checkout.base],
+    secrets: forgeTokens.flatMap((t) => [{ name: "git-token", value: t }, { name: "git-token", value: `${t}:` }]),
+  });
   return { kind: "pushed", sha, ...(screen !== undefined && screen.warnings.length > 0 ? { screen } : {}) };
 }
 

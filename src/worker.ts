@@ -35,7 +35,7 @@ import { changeClassRequired, sweepBulletin } from "./bulletin.js";
 import { parseSandboxUrls } from "./sandbox-pool.js";
 import { sweepThreadWarm, threadWarmStore, warmThreadEnabled } from "./thread-warm.js";
 import { parkSnapshotSweeper } from "./snapshot-gc.js";
-import { resolveSandboxReapMode, sandboxReaper } from "./sandbox-reap.js";
+import { releaseTerminalWorkspaces, resolveSandboxReapMode, sandboxReaper } from "./sandbox-reap.js";
 import { attributionsFrom } from "./attributed-spend.js";
 import {
   deliveryFromEvents,
@@ -1180,6 +1180,20 @@ export function startWorker(options: WorkerOptions): {
         );
         const settled = readOutcome(events);
         if (!settled.terminal) return; // a park is not a finish
+        // A run that went terminal WITHOUT a final pass never reaches the
+        // durable body's settle wrapper: cancelled while parked (a review
+        // follow-up replacing a run parked at the merge boundary — two live
+        // sandboxes left behind in the 2026-12-17 live proof, when the park
+        // held its container because the snapshot was refused), or failed by
+        // the run-level budget. Its workspaces are released here, once,
+        // under the terminal claim. Handles the body already settled answer
+        // 404, which is quiet. A workspace a person has taken over is theirs
+        // until handback; the reconciler (sandbox-reap.ts) stays the
+        // backstop.
+        if (executor.destroy !== undefined && events.some((e) => e.type === "run-cancelled" || e.type === "run-failed")) {
+          const takenOver = await loadTakeover(options.runtime, runId).catch(() => "unknown" as const);
+          if (takenOver === null) await releaseTerminalWorkspaces(events, (handle) => executor.destroy!(handle), log, runId);
+        }
         // The fleet resources this run held come back whatever the outcome was.
         await admission.releaseSlot(runId);
         await options.runtime.spend.release(runId).catch(() => {});

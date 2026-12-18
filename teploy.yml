@@ -206,8 +206,9 @@ env:
   # SHIP_SANDBOX_URL: set in the destination overlay (host addresses).
   # A versioned tag, not the mutable `:dev` (audit S-10): built on every
   # sandbox host with `images/build.sh --acp --tag <version> go node` before
-  # a deploy that names it. Since 0.7.1 the images carry no sudo.
-  SHIP_SANDBOX_IMAGE: ship-sandbox-harness:0.7.1
+  # a deploy that names it. Since 0.7.1 the images carry no sudo; since 0.7.2
+  # they ship an empty /tmp.
+  SHIP_SANDBOX_IMAGE: ship-sandbox-harness:0.7.2
   SHIP_SANDBOX_NETWORK: egress
 
   # Pinned rather than derived, and this is a KNOWN GAP being worked around: B1

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readdir, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, symlink, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -693,4 +693,139 @@ test("the sweeper deletes expired snapshots and re-asserts the cap", async () =>
   const trimmed = await sweepThreadWarm(store, { ttlSec: 3600, cap: 2, discard: async () => {} });
   assert.ok(trimmed >= 2, `the cap trims back to 2 (${trimmed} removed)`);
   assert.ok((await store.list()).length <= 3, "the live record plus the cap");
+});
+
+// ------------------------------------------- 2026-12-17 live proof findings
+
+/** Every spelling of `value` a leak could take: raw, base64 whole, and the offset base64 forms the needles use. */
+function spellings(value: string): string[] {
+  const bytes = Buffer.from(value, "utf8");
+  const forms = [value, bytes.toString("base64")];
+  for (let k = 0; k < 3; k++) {
+    const encoded = Buffer.concat([Buffer.alloc(k), bytes]).toString("base64");
+    forms.push(encoded.slice(Math.ceil((8 * k) / 6), Math.floor((8 * (k + bytes.length)) / 6)));
+  }
+  return forms;
+}
+
+/** Does `text` carry `value`, directly or inside a base64 blob it holds? */
+function carries(text: string, value: string): boolean {
+  if (spellings(value).some((form) => text.includes(form))) return true;
+  for (const blob of text.match(/[A-Za-z0-9+/=]{16,}/g) ?? []) {
+    const decoded = Buffer.from(blob, "base64").toString("utf8");
+    if (spellings(value).some((form) => decoded.includes(form))) return true;
+  }
+  return false;
+}
+
+test("SHIP-02 tier 2 (live 2026-12-17): a worker-scoped credential never rides an in-workspace scan — env, argv or file", async () => {
+  const forge = { name: "git-token", value: "FORGE-TOKEN-never-in-the-workspace-0123456789", scope: "worker" as const };
+  const harness = { name: "OPENAI_API_KEY", value: "sk-oai-HELD-BY-THE-WORKSPACE-0123456789" };
+  const base = await mkdtemp(join(tmpdir(), "tw-scope-tmp-"));
+  const root = await pushRepo("tw-scope-ws-");
+  const seen: string[] = [];
+  const real = scanExec(root, base);
+  const recording: AgentExecutor = {
+    ...real,
+    exec: async (command, options = {}) => {
+      seen.push(command, ...Object.values(options.env ?? {}));
+      return await real.exec(command, options);
+    },
+    putFile: async (path, data) => {
+      seen.push(path, typeof data === "string" ? data : Buffer.from(data).toString("utf8"));
+    },
+  };
+  // The forge token sits in the tree: the workspace scan must not be the
+  // thing that finds it (it would have to be handed the value to do so).
+  await writeFile(join(root, "leak.txt"), `${forge.value}\n`);
+  // An extra root standing in for /tmp and the vendor stores (the real ones
+  // are this machine's, not the test's).
+  const extra = await mkdtemp(join(tmpdir(), "tw-scope-root-"));
+  await writeFile(join(extra, "session.json"), "{}\n");
+  for (const run of [
+    () => workspaceSecretValueScan(recording, [forge, harness], "push", { base: "main" }),
+    () => workspaceSecretValueScan(recording, [forge, harness], "thread snapshot", { roots: [extra] }),
+    () => snapshotCredentialGate(recording, [forge, harness], "merge park snapshot", [extra], () => {}, "on"),
+  ]) {
+    await run();
+  }
+  assert.ok(seen.length > 0, "the scans ran in the workspace (not vacuous)");
+  assert.ok(seen.some((text) => carries(text, harness.value)), "positive control: the workspace-held harness key is still a needle");
+  for (const text of seen) assert.ok(!carries(text, forge.value), "a worker-scoped credential reached an in-workspace exec");
+
+  // Only worker-scoped values: nothing to match in the workspace, and no exec at all.
+  seen.length = 0;
+  assert.deepEqual(await workspaceSecretValueScan(recording, [forge], "push", { base: "main" }), { kind: "clean" });
+  assert.equal(seen.length, 0);
+});
+
+/**
+ * A PATH dir whose `id -u` answers another uid, so the scan sees every file
+ * as not its own — the shape root-owned image leftovers have, without root.
+ */
+async function otherUid(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "tw-fakeid-"));
+  const real = (await new LocalExecutor({ root: dir }).exec("command -v id")).stdout.trim();
+  await writeFile(join(dir, "id"), `#!/bin/sh\nif [ "$1" = -u ]; then echo 4242424; exit 0; fi\nexec ${shq(real)} "$@"\n`, { mode: 0o755 });
+  return dir;
+}
+
+test("live 2026-12-17: unreadable leftovers the run user neither owns nor can write are skipped with a note; anything it could have written still fails closed", async () => {
+  const key = { name: "OPENAI_API_KEY", value: "sk-oai-UNREADABLE-0123456789" };
+  const base = await mkdtemp(join(tmpdir(), "tw-unread-tmp-"));
+  const root = await mkdtemp(join(tmpdir(), "tw-unread-ws-"));
+  const leftovers = await mkdtemp(join(tmpdir(), "tw-unread-roots-"));
+  const path = `${await otherUid()}:${process.env.PATH ?? ""}`;
+  await writeFile(join(root, "ok.txt"), "nothing here\n");
+  // A root-only file and a root-only directory, as the image build leaves them.
+  await writeFile(join(leftovers, "compile-cache.bin"), "x");
+  await chmod(join(leftovers, "compile-cache.bin"), 0o000);
+  await mkdir(join(leftovers, "node-compile-cache"));
+  await writeFile(join(leftovers, "node-compile-cache", "entry"), "x");
+  await chmod(join(leftovers, "node-compile-cache"), 0o000);
+  try {
+    // As another uid: neither is the scan user's, neither is writable — skipped, counted, clean.
+    const foreign = await workspaceSecretValueScan(scanExec(root, base, { env: { PATH: path } }), [key], "thread snapshot", { roots: [leftovers] });
+    assert.equal(foreign.kind, "clean", JSON.stringify(foreign));
+    assert.equal(foreign.kind === "clean" ? foreign.skippedUnreadable : undefined, 2, "both leftovers are counted");
+    const gate = await snapshotCredentialGate(scanExec(root, base, { env: { PATH: path } }), [key], "thread snapshot", [leftovers], () => {}, "on");
+    assert.match("note" in gate ? (gate.note ?? "") : "", /passed over 2 path/, "the snapshot records the skip");
+
+    // As the owner (the real uid): the agent could have made these itself — fail closed, as before.
+    const own = await workspaceSecretValueScan(scanExec(root, base), [key], "thread snapshot", { roots: [leftovers] });
+    assert.match(own.kind === "failed" ? own.reason : "", /scan-walk-failed/, "an unreadable file the run user owns still fails the scan");
+  } finally {
+    await chmod(join(leftovers, "compile-cache.bin"), 0o644);
+    await chmod(join(leftovers, "node-compile-cache"), 0o755);
+  }
+
+  // Not the run user's, unreadable, but WRITABLE: the agent could have put
+  // bytes there it cannot read back — fail closed.
+  const writable = await mkdtemp(join(tmpdir(), "tw-unread-w-"));
+  await writeFile(join(writable, "drop"), `${key.value}\n`);
+  await chmod(join(writable, "drop"), 0o200);
+  try {
+    const out = await workspaceSecretValueScan(scanExec(root, base, { env: { PATH: path } }), [key], "thread snapshot", { roots: [writable] });
+    assert.match(out.kind === "failed" ? out.reason : "", /scan-unreadable-writable/);
+  } finally {
+    await chmod(join(writable, "drop"), 0o644);
+  }
+
+  // A readable file the scan user does not own is still read and matched.
+  const readable = await mkdtemp(join(tmpdir(), "tw-unread-r-"));
+  await writeFile(join(readable, "env.txt"), `${key.value}\n`);
+  const found = await workspaceSecretValueScan(scanExec(root, base, { env: { PATH: path } }), [key], "thread snapshot", { roots: [readable] });
+  assert.equal(found.kind, "material");
+});
+
+test("live 2026-12-17: every sandbox image empties /tmp and /var/tmp at the end of its build and checks it", async () => {
+  for (const stack of ["go", "node", "rust"]) {
+    const dockerfile = await readFile(new URL(`../images/sandbox-${stack}/Dockerfile`, import.meta.url), "utf8");
+    const runs = dockerfile.split("\n").map((line, i) => ({ line, i })).filter(({ line }) => line.startsWith("RUN "));
+    const last = runs[runs.length - 1]!;
+    const body = dockerfile.split("\n").slice(last.i).join("\n");
+    assert.match(last.line, /^RUN rm -rf \/tmp\/\* \/tmp\/\.\[!\.\]\* \/tmp\/\.\.\?\* \/var\/tmp\/\*/, `${stack}: the final RUN clears /tmp and /var/tmp`);
+    assert.match(body, /find \/tmp \/var\/tmp -mindepth 1/, `${stack}: and checks they are empty`);
+    assert.match(body, /sudo must not be installed/, `${stack}: the no-root invariant is still the final check`);
+  }
 });

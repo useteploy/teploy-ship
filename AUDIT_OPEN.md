@@ -1,6 +1,53 @@
 # Open audit items
 
-## 2026-12-17 — SHIP-02 tier 2 live proof, full sequence: the git legs hold; the credential scan hands the forge token to the workspace (OPEN, High)
+## 2026-12-17 — SHIP-02 tier 2 live proof, full sequence: the git legs hold; the credential scan handed the forge token to the workspace (High — fixed in 0.7.2)
+
+**Resolution (0.7.2), all three findings below fixed in code, each with a
+test that fails on the old code:**
+
+- **Forge token in the workspace scan.** `KnownSecret.scope: "worker"`
+  (`src/redact.ts`) marks a credential the workspace is never handed;
+  `checkoutSecrets` (`src/durable.ts`) marks the forge tokens so whenever git
+  runs on the worker. `workspaceSecretValueScan` builds its needles from
+  `workspaceHeldSecrets` only, so the in-workspace push, merge-park and
+  thread-snapshot scans carry the forwarded harness credentials (which the
+  workspace holds by design) and nothing else — with no harness credential
+  they do not exec at all. The forge tokens are matched on the worker
+  instead: `outsidePush` runs `scanOutgoingObjects` (`src/git-outside.ts`)
+  in the staging repository before the push — `git rev-list --objects` of
+  the pushed sha minus staging's tips piped to `git cat-file --batch`,
+  streamed through a fixed-string matcher (raw value, `token:`, and every
+  base64 offset form) — over every commit, tree and blob the push would
+  publish (file bytes, file names, messages, merge commits, add-then-remove
+  history). A finding throws `OutgoingCredentialError` (names only), which
+  `repo-push` records as a refusal; a scan that cannot run holds the push;
+  `SHIP_CREDENTIAL_SCAN=warn|off` apply as before. The snapshot scans do not
+  match the forge token: with git on the worker no byte the workspace holds
+  can carry it from Ship, and the only way to match it there was to hand it
+  over (pulling every snapshot root back to the worker was judged
+  disproportionate). Audit of every other workspace exec: the forwarded
+  harness env and credential files (by design), the in-container git's
+  credential (`SHIP_GIT_OUTSIDE_SANDBOX=off` only, warned at start), and no
+  other secret value. Tests: `src/durable.test.ts` drives a whole run (clone
+  → push → merge park → base moves → approve → rebase push → thread warmth →
+  warm follow-up → push → live thread snapshot) against a forge that requires
+  the token and asserts no workspace exec argv, exec env, upload or file
+  carries any form of it; `src/thread-warm.test.ts` and
+  `src/git-outside.test.ts` pin the scan scope and the worker-side matcher.
+- **Snapshots refused on image leftovers.** The images empty `/tmp` and
+  `/var/tmp` in their final layer and the build fails if either is not empty.
+  The snapshot scan now passes over (and counts, `credentialScanNote`) a file
+  or directory the run user neither owns nor can read nor can write — no
+  process of the run user can have written it (the images are sudo-free) —
+  and still fails closed on anything unreadable that the run user owns or can
+  write (the agent could have hidden bytes there).
+- **Replaced parked runs kept their sandboxes.** The worker's terminal
+  settlement now destroys every workspace a cancelled or failed run's log
+  names (`releaseTerminalWorkspaces`, `src/sandbox-reap.ts`), unless a person
+  holds a takeover of it; a handle already gone is a quiet 404.
+
+The original finding follows.
+
 
 The live proof owed below, run against the live 0.7.1 deployment on both
 forges, each on a throwaway private repository (deleted afterwards) holding

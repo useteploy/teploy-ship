@@ -574,3 +574,34 @@ test("C7: a second run on a held repo is QUEUED, not executed, and runs when the
   await until(() => fake.leaseAttempts.some((k) => k.includes("run-second")));
   await worker.stop();
 });
+
+// --- live 2026-12-17: a run cancelled while parked releases its sandbox ---
+
+test("live 2026-12-17: a parked run that a review follow-up replaced (cancelled, no final pass) has its sandboxes released at settlement", async (t) => {
+  withoutSelfwatch(t);
+  const at = "2026-12-17T00:00:00.000Z";
+  const events: WorkflowEvent[] = [
+    startedEvent(HELD_INPUT, `${FINGERPRINT_SCHEME}:0000000000000000`),
+    { v: WIRE_FORMAT_VERSION, seq: 1, type: "step-completed", name: "sandbox", at, data: { result: { handle: "p0:sbx-parked", boot: "cold" } } },
+    { v: WIRE_FORMAT_VERSION, seq: 2, type: "step-completed", name: "merge-restore", at, data: { result: "p1:sbx-restored" } },
+    { v: WIRE_FORMAT_VERSION, seq: 3, type: "run-cancelled", at, data: { reason: "revision:run-follow-up" } },
+  ];
+  const fake = fakeRuntime(new Map([["run-replaced", events]]), [{ runId: "run-replaced", sleeping: false }]);
+  fake.metas.set("run-replaced", { runId: "run-replaced", task: "fix the thing", status: "cancelling", model: "fence", createdAt: at, updatedAt: at });
+  const destroyed: string[] = [];
+  const worker = makeWorker(fake, {
+    executor: {
+      ...refusingExecutor,
+      async destroy(handle: string) {
+        if (handle === "p1:sbx-restored") throw new Error("sandbox daemon: status 404 run not found");
+        destroyed.push(handle);
+      },
+    },
+  });
+  for (let i = 0; i < 200 && destroyed.length === 0; i++) await tick();
+  await worker.stop();
+  assert.deepEqual(destroyed, ["p0:sbx-parked"], "the parked container is released; the already-gone one is a quiet 404");
+  assert.deepEqual(fake.leaseAttempts.filter((k) => k.includes("lease")), [], "the cancelled run was never executed");
+  assert.ok(fake.logs.some((l) => l.includes("released 1 sandbox")), fake.logs.join("\n"));
+  assert.ok(!fake.logs.some((l) => l.includes("could not be released")), "a 404 is not reported");
+});
