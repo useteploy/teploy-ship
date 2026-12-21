@@ -4,12 +4,16 @@ All notable changes to Teploy Ship are recorded here.
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-20
+
 ### Upgrade notes
-- Previews need a teploy CLI that advertises `build-untrusted-v1` and
+- The image bundles the teploy CLI **v0.1.64** release (sha256-pinned), up
+  from v0.1.55. Elsewhere, previews need a teploy CLI that advertises `build-untrusted-v1` and
   `preview-egress-v1`. With an older one every preview fails with that reason;
   nothing is built or deployed. On the preview target they also need iptables,
-  iproute2, the br_netfilter kernel module, and root or passwordless sudo for
-  the SSH user.
+  iproute2, the br_netfilter kernel module, `mkfs.ext4`, 13 GB of free disk,
+  and root or passwordless sudo for the SSH user. A preview build and its cache
+  get at most 20 GB of disk per app.
 - Upgrade every other teploy client of the preview target too: an older one
   still starts unconfined previews, and its `teploy setup` can leave previews
   unreachable until the next one is deployed.
