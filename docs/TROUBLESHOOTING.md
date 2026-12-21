@@ -123,7 +123,7 @@ may negotiate** — an ed25519-only `known_hosts` reads as exactly this
 mismatch even though your key is fine. Add the missing algorithms' keys for
 the host (the file must also be readable by uid 1000 in the container). teploy
 CLI v0.1.37+ names the missing algorithms in the error; the container image
-carries v0.1.64 (Dockerfile `TEPLOY_VERSION`), so it does.
+carries v0.1.65 (Dockerfile `TEPLOY_VERSION`), so it does.
 
 ## Deploys and upgrades
 
@@ -144,6 +144,18 @@ reading UPGRADING.md §3's table yourself. The worker does NOT hold those runs
 — only preflight refuses.
 
 ## Network and firewall
+
+**A tailnet preview answers 403 to you, though you are on the tailnet.**
+Tailscale on the preview target rewrites forwarded traffic by default, so a
+request reaches Caddy from the docker bridge (172.x) instead of your 100.x
+address and the tailnet allowlist refuses it. On a target that shares no subnet
+routes, run `tailscale set --snat-subnet-routes=false` there. The LAN still gets
+403 afterwards.
+
+**A preview answers 502 and Caddy logs `no such host`.** The app's name is
+longer than about 12 characters and the bundled CLI is older than v0.1.65: the
+preview's container name is longer than one DNS label. Deploy Ship 0.7.4 or
+later, then deploy the preview again.
 
 These are the ports a deployment actually needs (full reasoning in DEPLOY.md):
 
