@@ -15,13 +15,13 @@
 # only that the download was not truncated. To bump: take the two
 # teploy_linux_*.tar.gz lines from the new release's checksums.txt.
 # Ship's argv against the CLI (build, preview deploy/list/destroy, deploy,
-# rollback, status, version --json) was checked against v0.1.55's flags.
+# rollback, status, version --json) was checked against v0.1.64's flags.
 # Same pinned base as the other stages (a Debian bookworm slim), so no new
 # digest enters the build; curl is installed in this throwaway stage only.
 FROM node:22-slim@sha256:f32b81066cde10a75dbac96646099533316d94bac4150c55da1636e1f0ffdc46 AS teploy-cli
-ARG TEPLOY_VERSION=0.1.55
-ARG TEPLOY_SHA256_AMD64=fbcb8cb5378c163b50c539452025fb3ce58b41d403d6dc2f6be537be41dbee39
-ARG TEPLOY_SHA256_ARM64=48d83c2e38921f20dd4245d23778fe00ad5c830d6963268dc976ab6d97c127ff
+ARG TEPLOY_VERSION=0.1.64
+ARG TEPLOY_SHA256_AMD64=2b25b86221fdf61817aa0b1ebce5226cd3bd86d645476bb863a18b2fe069e068
+ARG TEPLOY_SHA256_ARM64=8171cbfdf17174a4713bbe7d928f5803ad0f229de6f475ca0d5d96e6d38efcf9
 ARG TARGETARCH
 RUN set -eux; \
     apt-get update; \
@@ -38,7 +38,9 @@ RUN set -eux; \
     tar -xzf teploy.tar.gz teploy; \
     install -D -m 0755 teploy /out/teploy; \
     /out/teploy version --json | grep -q "\"version\":\"${TEPLOY_VERSION}\""; \
-    /out/teploy version --json | grep -q '"preview-exposure"'
+    for cap in preview-exposure build-untrusted-v1 preview-egress-v1; do \
+      /out/teploy version --json | grep -q "\"${cap}\""; \
+    done
 
 # ---------------------------------------------------------------------------
 # Builder: compile dist/ and web/dist/ from the source in this build context.

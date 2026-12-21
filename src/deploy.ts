@@ -9,8 +9,15 @@
  * sandbox — the agent executes model-authored commands on repo content that
  * may itself be attacker-controlled, which is exactly the threat the
  * default-deny egress policy and the approval gate exist for. So every command
- * here runs on the WORKER host, in an operator-configured directory, and the
- * only thing the run contributes is a branch name Ship generated itself.
+ * here runs on the WORKER host, in an operator-configured directory.
+ *
+ * What the run contributes is a branch name Ship generated itself, and the
+ * branch. The branch's code must not run here: this process's uid can read
+ * the worker's home and /proc/<worker>/environ. It runs on the target, in the
+ * CLI's isolated builder (`teploy build --untrusted`, which refuses the build
+ * types it cannot isolate) and then in a preview container with confined
+ * egress. What runs on this host is git, teploy, rsync and ssh, and
+ * previewEnv() keeps git from running anything out of the checkout.
  *
  * Nothing here uses a shell. Commands are argv arrays through `execFile`, and
  * the branch is checked with the same `assertGitSafe` that guards git refs, so
@@ -172,6 +179,10 @@ export type PreviewOutcome =
   | { kind: "skipped"; reason: string }
   | { kind: "failed"; reason: string };
 
+/** `teploy preview deploy --egress`. */
+export type PreviewEgress = "public" | "none" | "open";
+const PREVIEW_EGRESS: readonly string[] = ["public", "none", "open"] satisfies PreviewEgress[];
+
 /** Where and how this worker may deploy previews. Absent = feature off. */
 export interface PreviewTarget {
   /**
@@ -196,6 +207,16 @@ export interface PreviewTarget {
   baseDomain?: string;
   httpOnly?: boolean;
   allowIps?: string[];
+  /**
+   * What the preview container may reach. Absent = the operator config's
+   * `preview.egress`, else the CLI's default (public internet only).
+   */
+  egress?: PreviewEgress;
+  /**
+   * The operator accepted builds that are not isolated
+   * (SHIP_PREVIEW_UNISOLATED_BUILD=accept-risk). Absent = `--untrusted`.
+   */
+  unisolatedBuild?: boolean;
   /** Main's URL for the visual rung, when explicitly configured. */
   mainUrl?: string;
   /** Per-app overrides of `mainUrl`, applied by resolvePreviewTarget. */
@@ -242,6 +263,12 @@ const PREVIEW_ENV_NAMES = new Set([
  * a socket path and a file path, not credentials. What is checked on every
  * kept value is the one credential an allowlisted name can carry: a URL with
  * userinfo (a proxy setting).
+ *
+ * The GIT_CONFIG_* entries apply to every git a preview command starts, ours
+ * and the CLI's. An operator clone may have a hooks path or an fsmonitor
+ * relative to the work tree (husky sets `core.hooksPath=.husky/_`); in the
+ * preview worktree that path is the branch's, so `git worktree add` would run
+ * the branch's post-checkout hook as the worker.
  */
 export function previewEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
@@ -251,7 +278,14 @@ export function previewEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.Proc
     if (urlCarriesCredential(value)) continue;
     env[name] = value;
   }
-  return env;
+  return {
+    ...env,
+    GIT_CONFIG_COUNT: "2",
+    GIT_CONFIG_KEY_0: "core.hooksPath",
+    GIT_CONFIG_VALUE_0: "/dev/null",
+    GIT_CONFIG_KEY_1: "core.fsmonitor",
+    GIT_CONFIG_VALUE_1: "false",
+  };
 }
 
 /**
@@ -327,9 +361,12 @@ function rowUrl(row: PreviewRow): string | undefined {
  * when the build fails.
  *
  * Then three CLI calls, in order, because each is the input to the next:
- *   1. `teploy build --json`     — an image of THIS branch, without touching
+ *   1. `teploy build --untrusted --json`
+ *                                — an image of THIS branch, without touching
  *                                  production. `teploy deploy` would build one
  *                                  too, and also replace the running app.
+ *                                  Its build steps run in the target's
+ *                                  isolated builder, never on this host.
  *   2. `teploy preview deploy`   — runs that exact image on a temporary
  *                                  subdomain, with `--image` so the tag is
  *                                  passed rather than re-derived.
@@ -458,21 +495,25 @@ async function buildAndDeploy(opts: {
   // branch's.
   const cwd = opts.tree;
 
-  // Route options only when configured: the default argv is exactly what it
-  // was before tailnet mode existed, so a CLI without these flags keeps working.
+  // Route options only when configured.
   const route = [
     ...(target.baseDomain !== undefined ? ["--base-domain", target.baseDomain] : []),
     ...(target.httpOnly === true ? ["--http-only"] : []),
     ...(target.allowIps ?? []).flatMap((cidr) => ["--allow-ip", cidr]),
   ];
-  // A CLI that predates the route flags must be refused BEFORE the slow build,
-  // by what it advertises rather than by an "unknown flag" after the fact.
-  if (route.length > 0) {
-    const refusal = await exposureRefusal(run, bin, cwd);
-    if (refusal !== undefined) return { kind: "failed", reason: refusal };
-  }
+  // A CLI that predates what this preview depends on must be refused BEFORE
+  // the build, by what it advertises. The confinement capabilities are always
+  // required: an older CLI would start the preview on the shared network
+  // without a word.
+  const refusal = await capabilityRefusal(run, bin, cwd, [
+    PREVIEW_EGRESS_CAPABILITY,
+    ...(target.unisolatedBuild === true ? [] : [BUILD_UNTRUSTED_CAPABILITY]),
+    ...(route.length > 0 ? [PREVIEW_EXPOSURE_CAPABILITY] : []),
+  ]);
+  if (refusal !== undefined) return { kind: "failed", reason: refusal };
 
-  const built = await run([bin, "build", "--json", ...dest], { cwd, timeoutMs });
+  const isolation = target.unisolatedBuild === true ? [] : ["--untrusted"];
+  const built = await run([bin, "build", "--json", ...isolation, ...dest], { cwd, timeoutMs });
   if (built.code !== 0) {
     return { kind: "failed", reason: `teploy build failed (exit ${built.code}): ${tail(built.stderr || built.stdout)}` };
   }
@@ -489,7 +530,7 @@ async function buildAndDeploy(opts: {
   }
 
   const deployed = await run(
-    [bin, "preview", "deploy", branch, "--ttl", target.ttl ?? "24h", "--image", image, ...route, ...dest],
+    [bin, "preview", "deploy", branch, "--ttl", target.ttl ?? "24h", "--image", image, ...route, ...(target.egress !== undefined ? ["--egress", target.egress] : []), ...dest],
     { cwd, timeoutMs },
   );
   // Stamped once the CLI returned: the observe window (ladder-steps.ts) is
@@ -534,11 +575,15 @@ async function buildAndDeploy(opts: {
   return { kind: "failed", reason: `preview deployed but no URL could be established: ${tail(deployed.stdout)}` };
 }
 
-/** The `teploy version --json` capability token for the preview route flags. */
+/** `teploy version --json` capability token for the preview route flags. */
 export const PREVIEW_EXPOSURE_CAPABILITY = "preview-exposure";
+/** …for `build --untrusted`: the branch's build steps run in an isolated builder on the target. */
+export const BUILD_UNTRUSTED_CAPABILITY = "build-untrusted-v1";
+/** …for previews on a confined network, and `preview deploy --egress`. */
+export const PREVIEW_EGRESS_CAPABILITY = "preview-egress-v1";
 
-/** Why this CLI cannot take the route flags, or undefined when it advertises them. */
-async function exposureRefusal(run: CommandRunner, bin: string, cwd: string): Promise<string | undefined> {
+/** Why this CLI cannot deploy this preview, or undefined when it advertises everything needed. */
+async function capabilityRefusal(run: CommandRunner, bin: string, cwd: string, needed: string[]): Promise<string | undefined> {
   const version = await run([bin, "version", "--json"], { cwd, timeoutMs: 60_000 });
   let capabilities: unknown;
   try {
@@ -546,10 +591,12 @@ async function exposureRefusal(run: CommandRunner, bin: string, cwd: string): Pr
   } catch {
     capabilities = undefined;
   }
-  if (version.code === 0 && Array.isArray(capabilities) && capabilities.includes(PREVIEW_EXPOSURE_CAPABILITY)) return undefined;
+  const has = version.code === 0 && Array.isArray(capabilities) ? capabilities : [];
+  const missing = needed.filter((c) => !has.includes(c));
+  if (missing.length === 0) return undefined;
   return (
-    `the teploy CLI (${bin}) does not advertise the ${PREVIEW_EXPOSURE_CAPABILITY} capability in \`teploy version --json\`, ` +
-    `so it cannot deploy a tailnet preview (--base-domain/--http-only/--allow-ip); upgrade the CLI on this worker. ` +
+    `the teploy CLI (${bin}) does not advertise ${missing.join(", ")} in \`teploy version --json\`, ` +
+    `so it cannot isolate this branch's build, confine the preview or gate its route as configured; upgrade the CLI on this worker. ` +
     `Nothing was built or deployed` +
     (version.code !== 0 ? ` (version exited ${version.code}: ${tail(version.stderr || version.stdout, 2)})` : "")
   );
@@ -657,13 +704,22 @@ export function previewTargetFromEnv(env: NodeJS.ProcessEnv = process.env): Prev
   const timeout = Number(env.SHIP_PREVIEW_TIMEOUT_MS);
   const tailnet = tailnetRoute((env.SHIP_PREVIEW_TAILNET_IP ?? "").trim());
   const main = mainUrls((env.SHIP_PREVIEW_MAIN_URL ?? "").trim());
-  const invalid = [tailnet.invalid, main.invalid].filter((r): r is string => r !== undefined);
+  const egress = (env.SHIP_PREVIEW_EGRESS ?? "").trim();
+  const unisolated = (env.SHIP_PREVIEW_UNISOLATED_BUILD ?? "").trim();
+  // A setting that loosens or tightens isolation is never guessed at.
+  const isolation = [
+    egress !== "" && !PREVIEW_EGRESS.includes(egress) ? `SHIP_PREVIEW_EGRESS=${JSON.stringify(egress)} is not public, none or open` : undefined,
+    unisolated !== "" && unisolated !== "accept-risk" ? `SHIP_PREVIEW_UNISOLATED_BUILD=${JSON.stringify(unisolated)} is not "accept-risk" (leave it unset to keep preview builds isolated)` : undefined,
+  ];
+  const invalid = [tailnet.invalid, main.invalid, ...isolation].filter((r): r is string => r !== undefined);
   return {
     dir,
     ...(bin !== "" ? { bin } : {}),
     ...(ttl !== "" ? { ttl } : {}),
     ...(destination !== "" ? { destination } : {}),
     ...(Number.isFinite(timeout) && timeout > 0 ? { timeoutMs: timeout } : {}),
+    ...(PREVIEW_EGRESS.includes(egress) ? { egress: egress as PreviewEgress } : {}),
+    ...(unisolated === "accept-risk" ? { unisolatedBuild: true } : {}),
     ...tailnet.route,
     ...main.urls,
     ...(invalid.length > 0 ? { invalid: invalid.join("; ") } : {}),
