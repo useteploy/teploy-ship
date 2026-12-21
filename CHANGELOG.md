@@ -4,6 +4,17 @@ All notable changes to Teploy Ship are recorded here.
 
 ## [Unreleased]
 
+## [0.7.4] - 2026-12-20
+
+### Fixed
+- The image bundles the teploy CLI **v0.1.65** (sha256-pinned). A preview of an
+  app whose name is longer than about 12 characters no longer answers every
+  request with 502.
+- Tailnet previews answered 403 to every tailnet client when Tailscale on the
+  preview target rewrote forwarded traffic, which it does by default. On a
+  target that shares no subnet routes, run
+  `tailscale set --snat-subnet-routes=false` (see TROUBLESHOOTING.md).
+
 ## [0.7.3] - 2026-12-20
 
 ### Upgrade notes

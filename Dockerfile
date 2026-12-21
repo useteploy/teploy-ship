@@ -15,13 +15,13 @@
 # only that the download was not truncated. To bump: take the two
 # teploy_linux_*.tar.gz lines from the new release's checksums.txt.
 # Ship's argv against the CLI (build, preview deploy/list/destroy, deploy,
-# rollback, status, version --json) was checked against v0.1.64's flags.
+# rollback, status, version --json) was checked against v0.1.65's flags.
 # Same pinned base as the other stages (a Debian bookworm slim), so no new
 # digest enters the build; curl is installed in this throwaway stage only.
 FROM node:22-slim@sha256:f32b81066cde10a75dbac96646099533316d94bac4150c55da1636e1f0ffdc46 AS teploy-cli
-ARG TEPLOY_VERSION=0.1.64
-ARG TEPLOY_SHA256_AMD64=2b25b86221fdf61817aa0b1ebce5226cd3bd86d645476bb863a18b2fe069e068
-ARG TEPLOY_SHA256_ARM64=8171cbfdf17174a4713bbe7d928f5803ad0f229de6f475ca0d5d96e6d38efcf9
+ARG TEPLOY_VERSION=0.1.65
+ARG TEPLOY_SHA256_AMD64=11f20aba7761b60bcf8bae99e484e0c25dcd663c7d298d5367ba50f13499889d
+ARG TEPLOY_SHA256_ARM64=45aa62013d9433ec83e47cbe15b0b6bef396f114ad2a003233f03f610c1f8798
 ARG TARGETARCH
 RUN set -eux; \
     apt-get update; \
